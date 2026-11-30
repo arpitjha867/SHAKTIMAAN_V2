@@ -36,7 +36,7 @@ generate_verilog:
 	@echo Compiling $(TOP_MODULE) in verilog ...
 	@mkdir -p $(BSVBUILDDIR); 
 	@mkdir -p $(VERILOGDIR); 
-	@bsc -u -verilog -elab -vdir $(VERILOGDIR) -bdir $(BSVBUILDDIR) -info-dir $(BSVBUILDDIR)\
+	@bsc -u -verilog -elab -aggressive-conditions -vdir $(VERILOGDIR) -bdir $(BSVBUILDDIR) -info-dir $(BSVBUILDDIR)\
   $(define_macros) -D verilog=True -D VERBOSITY=0 $(BSVCOMPILEOPTS) -p $(BSVINCDIR) -g $(TOP_MODULE) $(TOP_DIR)/$(TOP_FILE)\
   || (echo "BSC COMPILE ERROR"; exit 1) 
 
@@ -52,10 +52,10 @@ SOC_INC:=.:%/Libraries:$(SOC_BUILD):$(subst ./src/:,,$(FILES))
 SOC_ARGS?=
 
 # SoC testbench (Bluesim): accelerator + AXI fabric + BRAM. code.mem is read from $(SOC_BUILD).
-.PHONY: soc_compile soc_link soc_mem soc_run
+.PHONY: soc_compile soc_link soc_mem soc_run soc_regress
 soc_compile: soc_mem
 	@rm -f $(SOC_BUILD)/Soc.bo $(SOC_BUILD)/mkTbSoc.ba
-	@bsc -u -sim -no-aggressive-conditions -no-sched-conditions -simdir $(SOC_BUILD) -bdir $(SOC_BUILD) -info-dir $(SOC_BUILD) -p $(SOC_INC) -g mkTbSoc $(TOP_DIR)/Soc.bsv
+	@bsc -u -sim -aggressive-conditions -simdir $(SOC_BUILD) -bdir $(SOC_BUILD) -info-dir $(SOC_BUILD) -p $(SOC_INC) -g mkTbSoc $(TOP_DIR)/Soc.bsv
 
 soc_link: soc_compile
 	@bsc -e mkTbSoc -sim -o $(SOC_BUILD)/tbsoc -simdir $(SOC_BUILD) -bdir $(SOC_BUILD) -p $(BSC_LIBS)
@@ -66,6 +66,9 @@ soc_mem:
 
 soc_run: soc_link
 	cd $(SOC_BUILD) && ./tbsoc -m 250000 | tee run.log | grep -v "Decoding\|Received data\|Sending params"
+
+soc_regress:
+	software/regress.sh
 
 .PHONY: vivado_build
 vivado_build: 

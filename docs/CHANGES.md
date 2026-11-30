@@ -135,3 +135,28 @@ Added `build_soc/` (generated, regenerate with `make soc_run`).
 | Bluesim of `mkSmoke` | Not rerun at v3 |
 
 Anything not in this table has not been tested.
+
+---
+
+## Part D: step 1 - verifying the ISA features (working tree after v3, not yet committed)
+
+Goal: test 3x3 conv with padding and stride, ALU ops, accumulation, multi-tile programs. Doing so exposed four more bugs
+in the original design (all present in v1/v2/v3) that no earlier test could reveal. Each was found by a failing golden-model
+comparison and then traced in simulation.
+
+| # | Symptom | Root cause | Fix (file) |
+|---|---|---|---|
+| 1 | ReLU/min/max had no effect; the GEMM result passed through unchanged. | ALU write-back was broken in three ways. (a) `mav_put_result` returned a request every cycle, even without a result, and `ff_out_req_from_talu` was never dequeued, so results were lost after two entries. (b) The ALU's window/output counters advanced every clock instead of per operand, so output addresses were shifted by the read latency and the last outputs were dropped. (c) The ALU treated `output_address` MSB = 1 as OBUF1, the opposite of GEMM and STORE. The earlier "add 0" ALU test passed only because the ALU did nothing. | `tensor_alu.bsv`: counters advance per operand beat, a result FIFO with back-pressure (`put` is not ready when it is full), an output counter ends the instruction. `accelerator.bsv`: `deq` of the result FIFO, and buffer conditions swapped to the GEMM/STORE convention. |
+| 2 | The 9th GEMM of a 3x3 conv was lost and the program hung. | `fetch_decode` wrote decoded instructions to wires; when the target queue (8 entries) was full the instruction was silently dropped. | `fetch_decode.bsv`: four decode rules, each guarded by its opcode, writing to FIFOs read through `toGet`. |
+| 3 | Programs of more than about 25 instructions hung. | One long fetch burst occupies the single memory read port; when decode stalls (queues full, waiting for a LOAD) the burst stops mid-way and the LOAD's read can never be served: deadlock. | `fetch_decode.bsv`: credit-based fetch. A burst is only requested when its beats fit in `ff_fetch_data`; credits return when an instruction is decoded. Next-PC arithmetic was also corrected to advance by the full burst length (the original advanced by burst length minus one). |
+| 4 | Any GEMM with fewer than 16 active columns/lanes hung (e.g. 8 output channels). | (a) BSC's default conservative implicit conditions made the weight-response rule wait for all 16 banks. (b) The ALU read-request rule sent reads to all 16 banks but only consumed `num_valid` responses, filling the other banks' response FIFOs. | `Makefile`: `-aggressive-conditions` for `soc_compile` and `generate_verilog`. `accelerator.bsv`: ALU reads only active lanes. |
+
+Other changes in this step:
+
+| File | Change |
+|---|---|
+| `software/gen_code_mem.py` | Rewritten as a multi-test generator with a Python golden model: `gemm1x1`, `relu`, `alu`, `conv` (K = 1/3/5/7, stride, partial channels, channel/output tiles, ReLU, 2x2 max/sum pool). Packed output layout (`cout` words per pixel). |
+| `software/regress.sh`, `Makefile` target `soc_regress` | Runs 35 tests and writes `build_soc/regression.csv` (test, result, cycles). All pass. |
+| `verilog/*.v` | Regenerated from the fixed sources (`make generate_verilog`, BSC 2021.12.1). |
+
+Verified: `make soc_regress` = 35 passed, 0 failed; `make generate_verilog` succeeds.

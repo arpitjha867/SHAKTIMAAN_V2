@@ -354,23 +354,23 @@ package accelerator;
 			ff_req_in_tensor_alu.enq(req);
 		endrule
 
-		rule rl_send_in_req_talu(ff_req_in_tensor_alu.first.buffer);
+		rule rl_send_in_req_talu(!ff_req_in_tensor_alu.first.buffer);
 			let req = ff_req_in_tensor_alu.first;
 			for(Integer i=0; i<valueOf(`NUMCOLS); i=i+1)begin
-				//if(fromInteger(i) < req.num_valid)begin
+				if(fromInteger(i) < req.num_valid)begin
 					buffers.obuf1[i].portA.request.put(makeRequest(False, req.index, ?));
-				//end
+				end
 			end
 			ff_req_in_tensor_alu.deq();
 			ff_num_active_talu.enq(tuple2(req.num_valid, True));
 		endrule
 
-		rule rl_send_in_req_talu2(!ff_req_in_tensor_alu.first.buffer);
+		rule rl_send_in_req_talu2(ff_req_in_tensor_alu.first.buffer);
 			let req = ff_req_in_tensor_alu.first;
 			for(Integer i=0; i<valueOf(`NUMCOLS); i=i+1)begin
-				//if(fromInteger(i) < req.num_valid)begin
+				if(fromInteger(i) < req.num_valid)begin
 					buffers.obuf2[i].portA.request.put(makeRequest(False, req.index, ?));
-				//end
+				end
 			end
 			ff_req_in_tensor_alu.deq();
 			ff_num_active_talu.enq(tuple2(req.num_valid, False));
@@ -405,22 +405,24 @@ package accelerator;
 			ff_out_req_from_talu.enq(req);
 		endrule
 
-		rule rl_write_talu_output_to_obuf1(ff_out_req_from_talu.first.buffer);
+		rule rl_write_talu_output_to_obuf1(!ff_out_req_from_talu.first.buffer);
 			let req = ff_out_req_from_talu.first;
 			for(Integer i=0; i<valueOf(`NUMCOLS); i=i+1)begin
 				if(fromInteger(i) < req.num_valid)begin
 					buffers.obuf1[i].portB.request.put(makeRequest(True, req.index, req.values[i]));
 				end
 			end
+				ff_out_req_from_talu.deq();
 		endrule
 
-		rule rl_write_talu_output_to_obuf2(!ff_out_req_from_talu.first.buffer);
+		rule rl_write_talu_output_to_obuf2(ff_out_req_from_talu.first.buffer);
 			let req = ff_out_req_from_talu.first;
 			for(Integer i=0; i<valueOf(`NUMCOLS); i=i+1)begin
 				if(fromInteger(i) < req.num_valid)begin
 					buffers.obuf2[i].portB.request.put(makeRequest(True, req.index, req.values[i]));
 				end
 			end
+				ff_out_req_from_talu.deq();
 		endrule
 
 		FIFOF#(SRAMRdReq#(of_index, of_bank)) ff_req_from_store <- mkFIFOF();

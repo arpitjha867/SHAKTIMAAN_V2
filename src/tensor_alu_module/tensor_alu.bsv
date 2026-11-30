@@ -7,6 +7,7 @@ Details: Top Module of Vector ALU
 package tensor_alu;
 	import GetPut::*;
 	import Vector::*;
+        import FIFOF::*;
 	import isa::*;
 	//`include "Logger.bsv"
 	`include "systolic.defines"
@@ -46,7 +47,8 @@ package tensor_alu;
 		
 		Vector#(num_col, Reg#(Bit#(alu_width))) rg_operand_out <- replicateM(mkReg(0));
 		Vector#(num_col, RWire#(Bit#(alu_width))) wr_operand <- replicateM(mkRWire());
-		Vector#(num_col, RWire#(Bit#(alu_width))) wr_operand_out <- replicateM(mkRWire());
+		FIFOF#(TALUOutReq#(of_index, alu_width, num_col)) ff_result <- mkSizedFIFOF(4);
+		Reg#(Bit#(16)) rg_outputs_left <- mkReg(0);
 	
 		Reg#(Dim1) rg_i_var <- mkReg(1);
 		Reg#(Dim1) rg_j_var <- mkReg(1);
@@ -84,30 +86,32 @@ package tensor_alu;
 		endfunction
 		
 		// out = op(out, in)
-		rule rl_perform_computation(rg_alu_packet matches tagged Valid .alu_packet &&& !rg_alu_complete);
+		// Fires once per operand beat: the window/output counters follow operand arrival, not the clock.
+		rule rl_perform_computation(rg_alu_packet matches tagged Valid .alu_packet &&& !rg_alu_complete &&&
+									isValid(wr_operand[0].wget));
+			Vector#(num_col, Bit#(alu_width)) lv_vals = replicate(0);
+			Bool lv_window_done = (rg_k_out == alu_packet.window_height && rg_l_out == alu_packet.window_width);
 			for(Integer i = 0; i < vnum_col; i=i+1) begin
 				if(fromInteger(i) < alu_packet.num_active &&& wr_operand[i].wget matches tagged Valid .op)begin
 					let x = fn_alu(rg_operand_out[i], op, alu_packet.alu_opcode);
-					if(rg_k_out == alu_packet.window_height && rg_l_out == alu_packet.window_width)begin
-						wr_operand_out[i].wset(x);
+					if(lv_window_done)begin
+						lv_vals[i] = x;
 						rg_operand_out[i] <= alu_packet.use_immediate ? extend(alu_packet.immediate_value) : 0;
-						if(fromInteger(i) == 0)begin
-							$display($time, "writing output to buffer from talu");
-						end
 					end
-					else
-                                        begin
-				          rg_operand_out[i] <= x;
+					else begin
+						rg_operand_out[i] <= x;
 					end
 				end
 			end
-			if(rg_k_out == alu_packet.window_height && rg_l_out == alu_packet.window_width)begin
+			if(lv_window_done)begin
+				ff_result.enq(TALUOutReq{index: rg_output_addr, values: lv_vals, num_valid: alu_packet.num_active,
+										 buffer: rg_which_buffer});
 				rg_l_out <= 1;
 				rg_k_out <= 1;
 				rg_output_addr <= rg_output_addr + 1;
-				if(rg_req_complete)begin
+				rg_outputs_left <= rg_outputs_left - 1;
+				if(rg_outputs_left == 1)
 					rg_alu_complete <= True;
-				end
 			end
 			else if(rg_l_out == alu_packet.window_width)begin
 				rg_l_out <= 1;
@@ -122,7 +126,7 @@ package tensor_alu;
 		for(Integer i=0; i<vnum_col; i=i+1)begin
 			ifc_input[i] = (
 			interface Put;
-				method Action put(Bit#(alu_width) value);
+				method Action put(Bit#(alu_width) value) if(rg_alu_packet matches tagged Valid .p &&& !rg_alu_complete &&& ff_result.notFull);
 					wr_operand[i].wset(extend(value));
 				endmethod
 			endinterface
@@ -146,6 +150,7 @@ package tensor_alu;
 			rg_l_var <= 1;
 			rg_output_addr <= truncate(params.output_address);
 			rg_req_complete <= False;
+			rg_outputs_left <= zeroExtend(params.output_height) * zeroExtend(params.output_width);
 			rg_alu_complete <= False;
 			rg_which_buffer <= unpack(params.output_address[valueOf(of_index)-1]);//MSB of index
 			if(params.use_immediate)begin
@@ -211,16 +216,9 @@ package tensor_alu;
 			return TALUOpReq{ index: rg_scol_addr, num_valid: alu_packet.num_active, buffer: rg_which_buffer};
 		endmethod
 
-		method ActionValue#(TALUOutReq#(of_index, alu_width, num_col)) mav_put_result
-					if(rg_alu_packet matches tagged Valid .alu_packet);
-		  Vector#(nCol, Bit#(alu_width)) lv_temp = replicate(0);
-			$display($time, "method mav_put_result firing");
-		  for(Integer i=0; i< vnum_col; i= i+1) begin
-				if(fromInteger(i) < alu_packet.num_active &&& wr_operand_out[i].wget matches tagged Valid .op)begin
-					lv_temp[i] = op;
-				end
-		  end
-			return TALUOutReq{index: rg_output_addr, values: lv_temp, num_valid: alu_packet.num_active, buffer: rg_which_buffer};
+		method ActionValue#(TALUOutReq#(of_index, alu_width, num_col)) mav_put_result;
+			ff_result.deq();
+			return ff_result.first;
 		endmethod
 	
 		interface Get subifc_get_alu_complete;

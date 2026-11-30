@@ -63,7 +63,8 @@ bsc -v | head -1        # must print: Bluespec Compiler, version 2021.12.1 (buil
 ```
 
 (`/opt/tools/bsc/latest` points to 2026.07.1 on the development machine - do not use it.)
-`BLUESPECDIR` is not needed; the root `Makefile` uses `%/Libraries` from the compiler install.
+The SoC Bluesim build and `generate_verilog` use `-aggressive-conditions`; without it, GEMMs with fewer than 16 active
+columns deadlock. `BLUESPECDIR` is not needed; the root `Makefile` uses `%/Libraries` from the compiler install.
 `src/Makefile` is the old upstream flow and is not used.
 
 ---
@@ -86,11 +87,15 @@ Result: 10 files in `verilog/` (`mkshaktimaan`, `mkfetchdecode`, `mkdepend_resol
 
 ```bash
 make soc_run                                       # 2 pixels (default), prints RESULT: PASS
-make soc_run SOC_ARGS="--pixels 64"                # 64 pixels
-make soc_run SOC_ARGS="--pixels 255 --seed 7 --maxval 15"
-make soc_run SOC_ARGS="--pixels 128 --preload 1"   # accumulate path (GEMM preload_output=1)
+make soc_run SOC_ARGS="--test conv3x3 --size 8"    # 3x3 conv, pad 1, ReLU, 8x8x16 -> 8x8x16
+make soc_run SOC_ARGS="--test conv --k 7 --stride 2 --cin 3 --cout 8 --size 7"   # conv1-like layer
+make soc_run SOC_ARGS="--test pool --size 8"       # conv + ReLU + 2x2 max-pool
+make soc_regress                                   # full regression (35 tests), writes build_soc/regression.csv
 grep RESULT build_soc/run.log
 ```
+
+Test generator options (`software/gen_code_mem.py --help`): `--test gemm1x1|relu|alu|conv|conv3x3|conv3x3_s2|conv_cout32|conv_cin32|pool`,
+`--k {1,3,5,7} --stride --size --cin --cout --cin-tiles --cout-tiles --relu --pool none|max|sum --alu max|min|add --imm`.
 
 `soc_run` chains `soc_mem -> soc_compile -> soc_link -> run`:
 
@@ -193,34 +198,44 @@ used here: LOAD ifmap (0), LOAD weights (1 = push_next), GEMM (9), ALU (9), STOR
 
 ---
 
-## 5. What the accelerator can run now (v3)
+## 5. What the accelerator can run now
 
-Verified in Bluesim against a Python golden model (INT8 inputs/weights, exact 32-bit sums):
+All of the following are verified bit-exact against a Python golden model by `make soc_regress` (35 tests, all PASS):
 
-| Test (`SOC_ARGS`) | Result | `result_seen_at_cycle` (+/-16) |
-|---|---|---|
-| `--pixels 1` | PASS | 257 |
-| `--pixels 2` (default) | PASS | 283 |
-| `--pixels 3` | PASS | 309 |
-| `--pixels 16` | PASS | 736 |
-| `--pixels 64` | PASS | 2292 |
-| `--pixels 100 --seed 7 --maxval 15` | PASS | 3446 |
-| `--pixels 255` | PASS | 8491 |
-| `--pixels 4/16/128 --preload 1` | PASS | 391 / 925 / 5770 |
+| Feature | Tested |
+|---|---|
+| Dense GEMM (1x1 conv), 1..255 pixels | yes |
+| Accumulation with `preload_output` (up to 128 pixels) | yes |
+| Conv 1x1, 3x3, 5x5 (8 channels), 7x7 (3 channels) with zero padding `k//2` | yes |
+| Stride 1 and 2 | yes |
+| Accumulation over kernel offsets (up to 49 GEMM instructions) and over 2 input-channel tiles | yes |
+| 2 output-channel tiles, WBUF reloaded between tiles with the load/GEMM dependency tokens | yes |
+| Fewer than 16 active input rows (3, 8) and fewer than 16 active output columns (8, 12) | yes |
+| ALU: ReLU (max with immediate 0), min/add/max with immediate, 2x2 max-pool, 2x2 sum-pool, plain add | yes |
+| Multi-instruction programs of up to about 55 instructions, several STOREs | yes |
+| Signed INT8 data (inputs -8..7, weights -4..3) | yes |
 
-(Cycle counts cover the whole program: fetch, both loads, GEMM, ALU, store; values 0..7 or 0..15 only.)
+Typical results (Bluesim, ideal memory, cycles to first poll that saw the result, +/-16): 3x3 conv 8x8x16->16 with ReLU
+11784 cycles (147k MACs, about 12.5 MAC/cycle), 255-pixel GEMM 8511, conv1-like 7x7/s2 (3->8 channels, 7x7 input) 9156.
+See `build_soc/regression.csv` after `make soc_regress`.
 
-Limits and not-yet-verified features:
+Limits (ISA/encoding, not bugs):
 
-- Tested shape: 1x1 convolution = dense GEMM with K=16, N=16 (one weight tile), M up to 255 pixels.
-- `ofmap_height*ofmap_width` is an 8-bit product: **max 255 pixels per GEMM instruction**; with `preload_output=1`
-  **max 128**.
-- Not yet tested: 3x3 kernels with padding/stride, `pad_*` fields, `active_rows/cols < 16`, ALU ReLU/max-pool/shift,
-  `use_immediate`, several tiles per program, double buffering, OBUF2, non-zero preload data, negative values,
-  values larger than 15.
-- Memory model is 1 MB with ideal BRAM timing (`tb/bram.bsv`); no DRAM latency/bandwidth model.
-- Cycle counts are RTL-level (Bluesim); no frequency/area/power (needs synthesis: `make vivado_build`, Xilinx
-  `xc7a100tcsg324-1` in the Makefile).
+- `ofmap_height*ofmap_width` is an 8-bit product: **max 255 pixels per GEMM instruction**; with preload (i.e. any
+  accumulation, so any kernel larger than 1x1) **max 128**.
+- Row pitch inside IBUF is `stride_h` (4 bits): **input width x stride <= 15** (a 56-wide feature map must be tiled into
+  strips of at most 15 columns).
+- IBUF holds 256 pixels per channel tile, WBUF 256 weight rows (so `k*k*active_rows <= 255` per weight chunk), OBUF1 128 pixels
+  of accumulators per output tile (the buffer is selected by the index MSB).
+- At most 16 input and 16 output channels per GEMM; channel counts must be a multiple of 4 for the STORE beats.
+- The ALU has no right shift or division: **no requantisation and no average-pool divide** (shift is a left shift of the
+  accumulator by the operand). INT32 outputs have to be requantised outside the accelerator for INT8 layer chaining.
+- Immediates are 8-bit unsigned (0..255).
+
+Not yet tested: stride > 2, non-square images, kernels other than 1/3/5/7, more than 2 input-channel tiles, OBUF2, negative
+preload data coming from DRAM, double-buffered overlap of load and compute, ALU shift, programs of hundreds of instructions.
+The memory model is 1 MB with ideal BRAM timing (`tb/bram.bsv`); no DRAM latency/bandwidth model. Cycle counts are
+RTL-level (Bluesim); no frequency/area/power.
 
 ---
 
@@ -231,17 +246,19 @@ Limits and not-yet-verified features:
 - Even with a working testbench the original array **stalls after 2 pixels per column** (data is dropped inside
   the array, see CHANGES.md). The v2 RTL is identical to the original RTL, so it has the same flaw.
 
-**v3:** the array no longer stalls and is bit-exact on the verified GEMM tiles above, but it still needs more
-work before real workloads (no more changes to the array's dataflow are known to be required; the work is mostly
-software/testbench):
+**v3 (array fix only):** the array no longer stalls, but the ALU write-back, the instruction decode and the fetch unit
+still had bugs (see CHANGES.md part D): ReLU/pooling had no effect, instructions were dropped when a queue was full, programs
+of more than about 25 instructions deadlocked, and fewer than 16 active output columns hung. These are fixed in the
+working tree after v3 (step 1 of the plan); until committed as a new tag, the commands above need these fixes.
 
-1. A layer-to-instruction compiler (tiling, quantisation, DRAM layout, dependency flags, golden model) built on
-   `software/gen_code_mem.py`.
-2. Verify the untested ISA features listed in section 5 (3x3 conv + padding, ALU ops, accumulation across
-   kernel offsets/channel tiles, multi-tile programs).
-3. A larger memory map (`MemoryEnd`/`ADDR_SPACE` in `systolic.defines`/`Soc.bsv`; currently 1 MB) and a testbench that reads
+**Still needed before real workloads** (the array dataflow itself needs no further change as far as is known):
+
+1. A layer-to-instruction compiler (tiling into strips of at most 15 columns and 128 pixels, quantisation, DRAM layout,
+   dependency flags, golden model) built on `software/gen_code_mem.py`.
+2. A larger memory map (`MemoryEnd`/`ADDR_SPACE` in `systolic.defines`/`Soc.bsv`; currently 1 MB) and a testbench that reads
    the program/result addresses from memory instead of compile-time constants.
-4. A way to run many layers (Bluesim is slow): simulate layer by layer and extrapolate.
+3. A way to run many layers (Bluesim is slow): simulate layer by layer and extrapolate.
+4. Requantisation between layers outside the accelerator (the ALU cannot shift right).
 5. GCN/Cora: the feature transform `X*W` is a dense GEMM and fits. Sparse aggregation `A*H` has no sparse
    support in this ISA: run it as a dense GEMM on the (quantised) adjacency matrix or on the host.
 

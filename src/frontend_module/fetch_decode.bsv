@@ -56,17 +56,25 @@ package fetch_decode;
 		/* Register and FIFO declarations */
     Reg#(Bit#(addr_width)) rg_pc <- mkReg(?);
     Reg#(Bit#(16)) rg_num_ins <- mkReg(0);
+    // Fetch credits = free space in ff_fetch_data. A burst is only requested when its beats are guaranteed to fit,
+    // otherwise a stalled decode would block the shared memory port and deadlock the loads it waits for.
+    Reg#(Bit#(16)) rg_credits <- mkReg(fromInteger(valueOf(`FETCH_QUEUE_SIZE)));
+    RWire#(Bit#(16)) rw_sent <- mkRWire();
+    PulseWire pw_dec_ld <- mkPulseWire();
+    PulseWire pw_dec_st <- mkPulseWire();
+    PulseWire pw_dec_alu <- mkPulseWire();
+    PulseWire pw_dec_cp <- mkPulseWire();
   
     Reg#(Bool) rg_complete <- mkReg(True);
   
     FIFOF#(Bit#(data_width)) ff_fetch_data <- mkSizedFIFOF(valueOf(`FETCH_QUEUE_SIZE));
   
-    Wire#(Dep_flags) wr_flags <- mkWire();
+    // Decoded instructions wait here until the dependency resolver accepts them (no drops under back-pressure).
   
-    Wire#(Params) wr_load  <- mkWire();
-    Wire#(Params) wr_store <- mkWire();
-    Wire#(Params) wr_compute <- mkWire();
-    Wire#(Params) wr_alu <- mkWire();
+    FIFOF#(Tuple2#(Dep_flags, Params)) ff_load_out <- mkFIFOF();
+    FIFOF#(Tuple2#(Dep_flags, Params)) ff_store_out <- mkFIFOF();
+    FIFOF#(Tuple2#(Dep_flags, Params)) ff_compute_out <- mkFIFOF();
+    FIFOF#(Tuple2#(Dep_flags, Params)) ff_alu_out <- mkFIFOF();
 		Wire#(Bool) wr_interrupt <- mkWire();
 
 		//Instantiating the master and slave interfaces  
@@ -102,17 +110,23 @@ package fetch_decode;
 		//This rule is used to send burst fetch request to the memory 
 		//Each burst length can maximum do 256 contiguous fetches
 		//num_ins/256 is the total number of fetch requests sent to the memory
-    rule rl_send_request(rg_num_ins > 0);
-      Bit#(8) burst_len = min(8'd255, truncate(rg_num_ins-1)); 
-      Bit#(12) lv_blen_shifted = zeroExtend(burst_len) << 4; // burstleng(8)+4//TODO: Is this change correct?
-      Bit#(addr_width) next_pc = rg_pc + zeroExtend(lv_blen_shifted);
-      rg_pc <= next_pc;
-      rg_num_ins <= rg_num_ins - zeroExtend(burst_len + 1);
-        
+    rule rl_send_request(rg_num_ins > 0 && rg_credits > 0);
+      Bit#(16) lv_beats = min(rg_credits, min(rg_num_ins, 16'd255));
+      Bit#(8) burst_len = truncate(lv_beats - 1);
+      Bit#(12) lv_offset = truncate(lv_beats) << 4;
+      rg_pc <= rg_pc + zeroExtend(lv_offset);
+      rg_num_ins <= rg_num_ins - lv_beats;
+      rw_sent.wset(lv_beats);
+
       let read_request = AXI4_Rd_Addr{ araddr: rg_pc, arid: `Fetch_master, arlen: burst_len, arprot: ?, //TODO: fix arprot
                                        arsize: 3'b100, arburst: 2'b01, aruser: 0};
       m_xactor.i_rd_addr.enq(read_request);
-			$display($time, "Sending request for addr: %x, pending: %x", rg_pc, rg_num_ins-zeroExtend(burst_len-1));
+    endrule
+
+    (* fire_when_enabled, no_implicit_conditions *)
+    rule rl_fetch_credit;
+      Bit#(16) lv_inc = (pw_dec_ld || pw_dec_st || pw_dec_alu || pw_dec_cp) ? 1 : 0;
+      rg_credits <= rg_credits + lv_inc - fromMaybe(0, rw_sent.wget);
     endrule
 
 
@@ -141,27 +155,36 @@ package fetch_decode;
 		//The fetched data is enqueued into the fetch pipeline FIFO, which is dequeued by 
 		//decode stage, which will decode the instructions and decide which command queue 
 		//the instructions' decoded params are enqueued
-    rule rl_decode;
+    function Opcode fn_opcode(Bit#(data_width) inst) = unpack(inst[127:124]);
+
+    rule rl_decode_load(fn_opcode(ff_fetch_data.first) == LOAD);
       Bit#(data_width) inst = ff_fetch_data.first;
       ff_fetch_data.deq();
-  
-      Opcode opcode = unpack(inst[127:124]);
-      Params params = unpack(inst[119:0]); //Padded instruction parameters
-			$display($time, "Decoding %x instruction: %x, %x, %x", opcode, params, inst[31:0], inst[123:120]);
+      pw_dec_ld.send();
+      ff_load_out.enq(tuple2(unpack(inst[123:120]), unpack(inst[119:0])));
+    endrule
 
-      wr_flags <= unpack(inst[123:120]); //Dependency flags 
-      if(opcode == LOAD) begin
-        wr_load <= params;
-      end
-      else if(opcode == STORE) begin
-        wr_store <= params;
-      end
-      else if(opcode == ALU) begin
-        wr_alu <= params;
-      end
-      else begin
-        wr_compute <= params;
-      end
+    rule rl_decode_store(fn_opcode(ff_fetch_data.first) == STORE);
+      Bit#(data_width) inst = ff_fetch_data.first;
+      ff_fetch_data.deq();
+      pw_dec_st.send();
+      ff_store_out.enq(tuple2(unpack(inst[123:120]), unpack(inst[119:0])));
+    endrule
+
+    rule rl_decode_alu(fn_opcode(ff_fetch_data.first) == ALU);
+      Bit#(data_width) inst = ff_fetch_data.first;
+      ff_fetch_data.deq();
+      pw_dec_alu.send();
+      ff_alu_out.enq(tuple2(unpack(inst[123:120]), unpack(inst[119:0])));
+    endrule
+
+    rule rl_decode_compute(fn_opcode(ff_fetch_data.first) != LOAD &&
+                           fn_opcode(ff_fetch_data.first) != STORE &&
+                           fn_opcode(ff_fetch_data.first) != ALU);
+      Bit#(data_width) inst = ff_fetch_data.first;
+      ff_fetch_data.deq();
+      pw_dec_cp.send();
+      ff_compute_out.enq(tuple2(unpack(inst[123:120]), unpack(inst[119:0])));
     endrule
     
 		//Exposing the master and slave fetch interface to the outer world 
@@ -171,31 +194,13 @@ package fetch_decode;
 		//These interfaces get the respective interface parameters and based on decode's signalling, 
 		//Will send it to the respective interface within the dependency resolver module
 
-    interface Get ifc_get_load_params;
-      method ActionValue#(Tuple2#(Dep_flags, Params)) get;
-				$display($time, "Sending params to load module %x, %x", wr_flags, wr_load);
-        return tuple2(wr_flags, wr_load);
-      endmethod
-    endinterface
+    interface Get ifc_get_load_params = toGet(ff_load_out);
   
-    interface Get ifc_get_store_params;
-      method ActionValue#(Tuple2#(Dep_flags, Params)) get;
-        return tuple2(wr_flags, wr_store);
-      endmethod
-    endinterface
+    interface Get ifc_get_store_params = toGet(ff_store_out);
   
-    interface Get ifc_get_compute_params;
-      method ActionValue#(Tuple2#(Dep_flags, Params)) get;
- 				$display($time, "Sending params to compute module %x, %x", wr_flags, wr_compute);
-				return tuple2(wr_flags, wr_compute);
-      endmethod
-    endinterface
+    interface Get ifc_get_compute_params = toGet(ff_compute_out);
   
-    interface Get ifc_get_alu_params;
-      method ActionValue#(Tuple2#(Dep_flags, Params)) get;
-        return tuple2(wr_flags, wr_alu);
-      endmethod
-    endinterface
+    interface Get ifc_get_alu_params = toGet(ff_alu_out);
 
 		method Bool send_interrupt = wr_interrupt;
 
