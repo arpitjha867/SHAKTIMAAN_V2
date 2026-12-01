@@ -52,7 +52,7 @@ SOC_INC:=.:%/Libraries:$(SOC_BUILD):$(subst ./src/:,,$(FILES))
 SOC_ARGS?=
 
 # SoC testbench (Bluesim): accelerator + AXI fabric + BRAM. code.mem is read from $(SOC_BUILD).
-.PHONY: soc_compile soc_link soc_mem soc_run soc_regress
+.PHONY: soc_compile soc_link soc_mem soc_run soc_regress soc_memsweep
 soc_compile: soc_mem
 	@rm -f $(SOC_BUILD)/Soc.bo $(SOC_BUILD)/mkTbSoc.ba
 	@bsc -u -sim -aggressive-conditions -simdir $(SOC_BUILD) -bdir $(SOC_BUILD) -info-dir $(SOC_BUILD) -p $(SOC_INC) -g mkTbSoc $(TOP_DIR)/Soc.bsv
@@ -65,10 +65,13 @@ soc_mem:
 	python3 software/gen_code_mem.py --out $(SOC_BUILD)/code.mem $(SOC_ARGS)
 
 soc_run: soc_link
-	cd $(SOC_BUILD) && ./tbsoc -m 250000 | tee run.log | grep -v "Decoding\|Received data\|Sending params"
+	cd $(SOC_BUILD) && ./tbsoc -m 2000000 | tee run.log | grep -v "Decoding\|Received data\|Sending params"
 
 soc_regress:
 	software/regress.sh
+
+soc_memsweep:
+	software/mem_sweep.sh "$(SOC_ARGS)" $(SOC_BUILD)/mem_sweep.csv
 
 .PHONY: vivado_build
 vivado_build: 

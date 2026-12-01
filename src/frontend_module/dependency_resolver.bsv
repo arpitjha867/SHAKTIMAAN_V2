@@ -52,6 +52,9 @@ package dependency_resolver;
     interface Put#(Bool) ifc_put_store_complete;
     interface Put#(Bool) ifc_put_gemm_complete;
     interface Put#(Bool) ifc_put_alu_complete;
+
+    // Performance monitor: bit0 load, bit1 GEMM, bit2 ALU, bit3 store; set between dispatch and completion.
+    method Bit#(4) busy_flags;
   endinterface 
 
   //(*synthesize*)
@@ -87,6 +90,12 @@ package dependency_resolver;
     Wire#(Bool) talu_gemm_dispatch <- mkWire();
     Wire#(Bool) talu_store_dispatch <- mkWire();
     Wire#(Bool) store_dispatch <- mkWire();
+
+    // Start/done toggles (one writer each) give busy = start != done without conflicting methods.
+    Reg#(Bit#(1)) rg_start_ld <- mkReg(0);  Reg#(Bit#(1)) rg_done_ld <- mkReg(0);
+    Reg#(Bit#(1)) rg_start_gm <- mkReg(0);  Reg#(Bit#(1)) rg_done_gm <- mkReg(0);
+    Reg#(Bit#(1)) rg_start_al <- mkReg(0);  Reg#(Bit#(1)) rg_done_al <- mkReg(0);
+    Reg#(Bit#(1)) rg_start_st <- mkReg(0);  Reg#(Bit#(1)) rg_done_st <- mkReg(0);
   
     function Bool fn_resolve_prev_pop(FIFOF#(Dep_flags) flag_queue, FIFOF#(Bool) dep_queue);
       Dep_flags flags = flag_queue.first;
@@ -183,6 +192,7 @@ package dependency_resolver;
     interface Get ifc_get_load_instruction;
       method ActionValue#(Load_params) get if(fn_resolve_next_pop(ff_load_queue, ff_gemm_to_load));
         ff_load_params.deq();
+        rg_start_ld <= ~rg_start_ld;
 	load_dispatch <= ff_load_queue.first.pop_next_dep;
         return ff_load_params.first;
       endmethod
@@ -192,12 +202,14 @@ package dependency_resolver;
       method Action put(Bool complete);
         fn_push_next(ff_load_queue, ff_load_to_gemm);
         ff_load_queue.deq();
+        rg_done_ld <= ~rg_done_ld;
       endmethod
     endinterface
   
     interface Get ifc_get_store_instruction;
       method ActionValue#(Store_params) get if(fn_resolve_prev_pop(ff_store_queue, ff_alu_to_store));
         ff_store_params.deq();
+        rg_start_st <= ~rg_start_st;
 	store_dispatch <= ff_store_queue.first.pop_prev_dep;
         return ff_store_params.first;
       endmethod
@@ -207,6 +219,7 @@ package dependency_resolver;
       method Action put(Bool complete);
 				fn_push_prev(ff_store_queue, ff_store_to_alu);
         ff_store_queue.deq();
+        rg_done_st <= ~rg_done_st;
       endmethod
     endinterface
   
@@ -215,6 +228,7 @@ package dependency_resolver;
         if(fn_resolve_prev_pop(ff_gemm_queue, ff_load_to_gemm) &&
            fn_resolve_next_pop(ff_gemm_queue, ff_alu_to_gemm));
         ff_gemm_params.deq();
+        rg_start_gm <= ~rg_start_gm;
 	gemm_load_dispatch <= ff_gemm_queue.first.pop_prev_dep;
 	gemm_alu_dispatch <= ff_gemm_queue.first.pop_next_dep;
         return ff_gemm_params.first;
@@ -226,6 +240,7 @@ package dependency_resolver;
         fn_push_prev(ff_gemm_queue, ff_gemm_to_load);
         fn_push_next(ff_gemm_queue, ff_gemm_to_alu);
         ff_gemm_queue.deq();
+        rg_done_gm <= ~rg_done_gm;
       endmethod
     endinterface
   
@@ -234,6 +249,7 @@ package dependency_resolver;
         if(fn_resolve_prev_pop(ff_alu_queue, ff_gemm_to_alu) &&
            fn_resolve_next_pop(ff_alu_queue, ff_store_to_alu));
         ff_alu_params.deq();
+        rg_start_al <= ~rg_start_al;
 	talu_gemm_dispatch <= ff_alu_queue.first.pop_prev_dep;
 	talu_store_dispatch <= ff_alu_queue.first.pop_next_dep;
         return ff_alu_params.first;
@@ -245,8 +261,15 @@ package dependency_resolver;
         fn_push_prev(ff_alu_queue, ff_alu_to_gemm);
         fn_push_next(ff_alu_queue, ff_alu_to_store);
         ff_alu_queue.deq();
+        rg_done_al <= ~rg_done_al;
       endmethod
     endinterface
+
+
+    method Bit#(4) busy_flags;
+      return {pack(rg_start_st != rg_done_st), pack(rg_start_al != rg_done_al),
+              pack(rg_start_gm != rg_done_gm), pack(rg_start_ld != rg_done_ld)};
+    endmethod
 
   endmodule
 

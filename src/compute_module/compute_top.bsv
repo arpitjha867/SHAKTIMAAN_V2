@@ -94,7 +94,7 @@ package compute_top;
     Reg#(Dim1) rg_wt_cntr <- mkReg(0);
 
     Wire#(SRAM_index#(wt_index)) wr_wt_req <- mkWire();
-    PulseWire pw_last_col_out <- mkPulseWire();
+    Vector#(nCol, PulseWire) pw_col_out <- replicateM(mkPulseWire());
 
     // Elastic request queues: the generator stalls instead of dropping requests when a consumer is slow.
     Vector#(nRow, FIFOF#(SRAMKRdReq#(if_index))) ff_inp_req <- replicateM(mkFIFOF());
@@ -134,8 +134,13 @@ package compute_top;
       endrule
     end
 
+    // One pulse wire per column (a shared wire/register written by all 16 output methods serialises them to one column per cycle).
+    Bool lv_col_out_pulse = False;
+    for(Integer i=0; i<cols; i=i+1)
+      lv_col_out_pulse = lv_col_out_pulse || pw_col_out[i];
+
     // Counting in a separate rule keeps the per-column output methods from conflicting on rg_new_out_cntr.
-    rule rl_dec_new_out_cntr(pw_last_col_out);
+    rule rl_dec_new_out_cntr(lv_col_out_pulse);
       rg_new_out_cntr <= rg_new_out_cntr - 1;
     endrule
 
@@ -207,7 +212,7 @@ package compute_top;
             let value <- systolic.subifc_cols[i].subifc_get_acc.get();
 						rg_new_out_addr[i] <= rg_new_out_addr[i] + 1;
 						if(fromInteger(i)==validValue(rg_params).active_cols-1)begin
-              pw_last_col_out.send();
+              pw_col_out[i].send();
 						end
             return SRAMKWrReq{index: rg_new_out_addr[i], data: value, valid: rg_which_buffer};
           endmethod

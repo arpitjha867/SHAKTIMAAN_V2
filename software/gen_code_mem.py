@@ -15,6 +15,7 @@ Tests (--test):
 Memory map (must match src/Soc.bsv): base 0x00800000, 16 bytes per line.
 """
 import argparse
+import json
 import os
 import random
 
@@ -83,6 +84,8 @@ class Test:
         self.prog = []
         self.mem = {}          # line index -> 128-bit value
         self.out_words = []    # expected output int32 words, in store order
+        self.macs = 0          # array MACs issued: pixels x active rows x active columns, summed over GEMMs
+        self.counts = {"LOAD": 0, "STORE": 0, "GEMM": 0, "ALU": 0}
 
     def put(self, addr, val):
         assert (addr - MEM_BASE) % 16 == 0
@@ -90,6 +93,14 @@ class Test:
 
     def add(self, opcode, flags, params):
         self.prog.append(instr(opcode, flags, params))
+        self.counts[{OP_LOAD: "LOAD", OP_STORE: "STORE", OP_GEMM: "GEMM", OP_ALU: "ALU"}[opcode]] += 1
+        if opcode == OP_GEMM:
+            # fields from the top of the 120 parameter bits: 3x15 addresses, height, width, rows, cols (8 bits each)
+            h = (params >> 67) & 0xFF
+            w = (params >> 59) & 0xFF
+            rows = (params >> 51) & 0xFF
+            cols = (params >> 43) & 0xFF
+            self.macs += h * w * rows * cols
 
     def put_bytes(self, base, rows):
         """rows: list of 16 signed int8 values per line (bank 0 = first byte)."""
@@ -102,7 +113,7 @@ class Test:
         for p in pixels:
             self.out_words.extend(p)
 
-    def finish(self, out_path):
+    def finish(self, out_path, args=None):
         assert len(self.out_words) % 4 == 0, "output must be a whole number of 16-byte beats"
         n_beats = len(self.out_words) // 4
         for i, v in enumerate(self.prog):
@@ -120,6 +131,12 @@ class Test:
                 f.write("%032x\n" % self.mem.get(i, 0))
         with open(os.path.join(d, "soc_test.defines"), "w") as f:
             f.write("`define NUM_INS %d\n`define OUT_BEATS %d\n" % (len(self.prog), n_beats))
+            f.write("`define MEM_RD_LAT %d\n`define MEM_BW %d\n`define MAX_CYCLES %d\n"
+                    % (args.mem_lat, args.mem_bw, args.max_cycles))
+        info = {"macs": self.macs, "ops": 2 * self.macs, "instructions": self.counts,
+                "output_bytes": n_beats * 16, "mem_lat": args.mem_lat, "mem_bw_bytes_per_cycle": args.mem_bw}
+        with open(os.path.join(d, "test_info.json"), "w") as f:
+            json.dump(info, f, indent=1)
         print("wrote %s: %d instructions, %d output words, %d output beats"
               % (out_path, len(self.prog), len(self.out_words), n_beats))
 
@@ -332,6 +349,9 @@ def main():
     ap.add_argument("--imm", type=int, default=0, help="alu test: immediate 0..255")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--maxval", type=int, default=7)
+    ap.add_argument("--mem-lat", type=int, default=0, help="memory model: read latency in cycles (0 = ideal)")
+    ap.add_argument("--mem-bw", type=int, default=0, help="memory model: shared read+write bytes per cycle (0 = unlimited)")
+    ap.add_argument("--max-cycles", type=int, default=2000000, help="testbench timeout in cycles")
     ap.add_argument("--out", default="build_soc/code.mem")
     a = ap.parse_args()
     rnd = random.Random(a.seed)
@@ -353,7 +373,7 @@ def main():
                       k=a.k, cin=a.cin, cout=a.cout, pool_op=a.pool if a.pool != "none" else "max")
     else:
         raise SystemExit("unknown test " + name)
-    t.finish(a.out)
+    t.finish(a.out, a)
 
 
 if __name__ == "__main__":

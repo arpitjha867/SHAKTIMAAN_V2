@@ -15,7 +15,8 @@ package Soc;
 	// Must match software/gen_code_mem.py (OUT_BEATS and NUM_INS come from the generated soc_test.defines)
 	`define OUT_BASE 'h00830000
 	`define EXP_BASE 'h00840000
-	`define POLL_INTERVAL 16
+	`define POLL_INTERVAL 2000
+	`define IDLE_BEFORE_POLL 256
 	`include "soc_test.defines"
 
 	typedef enum {WaitCfg, PollWait, PollRsp, CmpReqA, CmpRspA, CmpReqB, CmpRspB, Report} PollState deriving(Bits, Eq, FShow);
@@ -34,12 +35,13 @@ package Soc;
 	module mkTbSoc(Empty);
 	
 		Reg#(Bool) rg_start <- mkReg(True);
+		Reg#(Bit#(32)) rg_cycle <- mkReg(0);
 
 		Ifc_accelerator systolic <- mk_accelerator;
 		AXI4_Fabric_IFC#(`Num_masters, `Num_slaves, `ADDR_WIDTH, `BUS_WIDTH, 0) fabric <- mkAXI4_Fabric(fn_slave_map);
 
     AXI4_Master_Xactor_IFC#(`ADDR_WIDTH, `BUS_WIDTH, 0) m_xactor <- mkAXI4_Master_Xactor;  
-    Ifc_bram_axi4#(`ADDR_WIDTH, `BUS_WIDTH, 0, `ADDR_SPACE) main_memory <- mkbram_axi4(`MemoryBase, "code.mem", "MainMEM");
+    Ifc_bram_axi4#(`ADDR_WIDTH, `BUS_WIDTH, 0, `ADDR_SPACE) main_memory <- mkbram_axi4_dram(`MemoryBase, "code.mem", "MainMEM", `MEM_RD_LAT, `MEM_BW);
 	
 		mkConnection(m_xactor.axi_side, fabric.v_from_masters[`CPU_master]);
 		mkConnection(systolic.ifc_fetch_master, fabric.v_from_masters[`Fetch_master]);
@@ -49,8 +51,11 @@ package Soc;
 		mkConnection(fabric.v_to_slaves[`Memory_slave], main_memory.slave);
 		mkConnection(fabric.v_to_slaves[`Systolic_slave], systolic.ifc_fetch_slave);
 
+		Reg#(Bit#(32)) rg_cfg_cycle <- mkReg(0);
+
 		rule rl_start(rg_start);
 			rg_start <= False;
+			rg_cfg_cycle <= rg_cycle;
      AXI4_Wr_Addr#(`ADDR_WIDTH, 0) write_addr = AXI4_Wr_Addr {awaddr: `CONFIG_ADDR, awuser: 0, awlen: 0,
                        awsize: 4, awburst: 'b01, awid: `CPU_master, awprot: ?};
       m_xactor.i_wr_addr.enq(write_addr);
@@ -62,19 +67,49 @@ package Soc;
 			AXI4_Wr_Data#(`BUS_WIDTH) write_data = AXI4_Wr_Data {wdata: lv_value, wstrb: '1, wlast: True, wid: `CPU_master};
 			m_xactor.i_wr_data.enq(write_data);
 		endrule
-		Reg#(Bit#(32)) rg_cycle <- mkReg(0);
 		rule rl_cycle;
 			rg_cycle <= rg_cycle + 1;
-			if(rg_cycle == 200000) begin
+			if(rg_cycle == `MAX_CYCLES) begin
 				$display("TIMEOUT: result never appeared (FAIL)");
 				$finish(1);
+			end
+		endrule
+
+		// Performance monitor: cycles each unit has an instruction in flight (bit0 load, bit1 GEMM, bit2 ALU, bit3 store).
+		Reg#(Bit#(32)) rg_cyc_ld <- mkReg(0);
+		Reg#(Bit#(32)) rg_cyc_gm <- mkReg(0);
+		Reg#(Bit#(32)) rg_cyc_al <- mkReg(0);
+		Reg#(Bit#(32)) rg_cyc_st <- mkReg(0);
+		Reg#(Bit#(32)) rg_cyc_any <- mkReg(0);
+		Reg#(Bit#(32)) rg_cyc_ld_gm <- mkReg(0);
+		Reg#(Bit#(32)) rg_first_busy <- mkReg(0);
+		Reg#(Bit#(32)) rg_last_busy <- mkReg(0);
+		Reg#(Bool) rg_seen_busy <- mkReg(False);
+		Reg#(Bit#(32)) rg_idle <- mkReg(0);
+
+		(* fire_when_enabled, no_implicit_conditions *)
+		rule rl_perf;
+			Bit#(4) b = systolic.perf_busy;
+			if(b[0] == 1) rg_cyc_ld <= rg_cyc_ld + 1;
+			if(b[1] == 1) rg_cyc_gm <= rg_cyc_gm + 1;
+			if(b[2] == 1) rg_cyc_al <= rg_cyc_al + 1;
+			if(b[3] == 1) rg_cyc_st <= rg_cyc_st + 1;
+			if(b[0] == 1 && b[1] == 1) rg_cyc_ld_gm <= rg_cyc_ld_gm + 1;
+			rg_idle <= (b != 0) ? 0 : rg_idle + 1;
+			if(b != 0) begin
+				rg_cyc_any <= rg_cyc_any + 1;
+				rg_last_busy <= rg_cycle;
+				if(!rg_seen_busy) begin
+					rg_seen_busy <= True;
+					rg_first_busy <= rg_cycle;
+				end
 			end
 		endrule
 
 		// The CPU master polls the last output beat until it differs from the sentinel, then compares OUT with EXP.
 		Bit#(128) sentinel = 128'hDEADBEEFDEADBEEFDEADBEEFDEADBEEF;
 		Reg#(PollState) rg_state <- mkReg(WaitCfg);
-		Reg#(Bit#(8)) rg_wait <- mkReg(0);
+		Reg#(Bit#(16)) rg_wait <- mkReg(0);
 		Reg#(Bit#(16)) rg_idx <- mkReg(0);
 		Reg#(Bit#(16)) rg_errors <- mkReg(0);
 		Reg#(Bit#(128)) rg_got <- mkReg(0);
@@ -91,8 +126,10 @@ package Soc;
 			let r <- pop_o(m_xactor.o_wr_resp);
 		endrule
 
-		rule rl_wait_cfg(rg_state == WaitCfg && !rg_start);
-			rg_wait <= `POLL_INTERVAL;
+		// Poll only after all units have been idle for a while, and then rarely: every CPU read occupies the fabric's single
+		// outstanding-read slot and would otherwise slow the accelerator being measured.
+		rule rl_wait_cfg(rg_state == WaitCfg && !rg_start && rg_seen_busy && rg_idle >= `IDLE_BEFORE_POLL);
+			rg_wait <= 0;
 			rg_state <= PollWait;
 		endrule
 
@@ -150,6 +187,23 @@ package Soc;
 		rule rl_report(rg_state == Report);
 			$display("RESULT: %s, beats=%0d, errors=%0d, result_seen_at_cycle=%0d",
 				rg_errors == 0 ? "PASS" : "FAIL", `OUT_BEATS, rg_errors, rg_done_cycle);
+			// Machine-readable performance lines (parsed by software/perf_report.py). Memory counters are per AXI id.
+			$display("PERF cfg_cycle=%0d", rg_cfg_cycle);
+			$display("PERF first_busy_cycle=%0d", rg_first_busy);
+			$display("PERF last_busy_cycle=%0d", rg_last_busy);
+			$display("PERF poll_done_cycle=%0d", rg_done_cycle);
+			$display("PERF busy_load=%0d", rg_cyc_ld);
+			$display("PERF busy_gemm=%0d", rg_cyc_gm);
+			$display("PERF busy_alu=%0d", rg_cyc_al);
+			$display("PERF busy_store=%0d", rg_cyc_st);
+			$display("PERF busy_any=%0d", rg_cyc_any);
+			$display("PERF overlap_load_gemm=%0d", rg_cyc_ld_gm);
+			$display("PERF fetch_rd_beats=%0d", main_memory.rd_beats(fromInteger(`Fetch_master)));
+			$display("PERF fetch_rd_bursts=%0d", main_memory.rd_bursts(fromInteger(`Fetch_master)));
+			$display("PERF load_rd_beats=%0d", main_memory.rd_beats(fromInteger(`Load_master)));
+			$display("PERF load_rd_bursts=%0d", main_memory.rd_bursts(fromInteger(`Load_master)));
+			$display("PERF store_wr_beats=%0d", main_memory.wr_beats(fromInteger(`Store_master)));
+			$display("PERF store_wr_bursts=%0d", main_memory.wr_bursts(fromInteger(`Store_master)));
 			$finish(rg_errors == 0 ? 0 : 1);
 		endrule
 	endmodule

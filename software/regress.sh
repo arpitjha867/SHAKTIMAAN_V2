@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Runs the SoC regression: every test is compiled/generated with `make soc_run` and checked against the Python golden model.
 # Usage: software/regress.sh            (from the repo root, with BSC 2021.12.1 on PATH)
-# Output: a table on stdout and build_soc/regression.csv (test, result, cycles).
+# Output: a table on stdout, build_soc/regression.csv (test, result, exec cycles) and build_soc/regression_perf.csv (full PERF metrics).
 set -u
 cd "$(dirname "$0")/.."
 mkdir -p build_soc
 csv=build_soc/regression.csv
 echo "test,result,cycles" > "$csv"
+rm -f build_soc/regression_perf.csv
 pass=0; fail=0
 
 tests=(
@@ -50,7 +51,8 @@ tests=(
 for args in "${tests[@]}"; do
   out=$(make soc_run SOC_ARGS="$args" 2>&1 | grep "RESULT\|TIMEOUT\|^Error\|Traceback" | head -1)
   if [[ "$out" == RESULT:\ PASS* ]]; then
-    cyc=$(sed -n 's/.*result_seen_at_cycle=\([0-9]*\).*/\1/p' <<<"$out")
+    python3 software/perf_report.py --csv build_soc/regression_perf.csv --label "$args" --quiet
+    cyc=$(python3 -c "import csv;print([r for r in csv.DictReader(open('build_soc/regression_perf.csv'))][-1]['exec_cycles'])")
     printf "PASS  %-58s %8s cycles\n" "$args" "$cyc"
     echo "\"$args\",PASS,$cyc" >> "$csv"; pass=$((pass+1))
   else

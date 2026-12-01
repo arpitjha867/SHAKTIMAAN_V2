@@ -39,6 +39,8 @@ package accelerator;
     interface AXI4_Master_IFC#(`DRAM_ADDR_WIDTH,`AXI_DATAWIDTH, 0) ifc_fetch_master;
     interface AXI4_Slave_IFC#(`DRAM_ADDR_WIDTH, `AXI_DATAWIDTH, 0) ifc_fetch_slave;
 		method Bool send_interrupt_to_proc;
+    // Performance monitor: bit0 load, bit1 GEMM, bit2 ALU, bit3 store unit busy (instruction in flight).
+    method Bit#(4) perf_busy;
   endinterface
 
 	(*synthesize*)
@@ -510,6 +512,7 @@ package accelerator;
 
 		method Bool send_interrupt_to_proc = st_module.send_interrupt || ld_module.send_interrupt || fetch_decode.send_interrupt;
 			
+    method Bit#(4) perf_busy = dependency_module.busy_flags;
 
     interface ifc_load_master = ld_module.master;
     interface ifc_store_master = st_module.master;

@@ -160,3 +160,53 @@ Other changes in this step:
 | `verilog/*.v` | Regenerated from the fixed sources (`make generate_verilog`, BSC 2021.12.1). |
 
 Verified: `make soc_regress` = 35 passed, 0 failed; `make generate_verilog` succeeds.
+
+---
+
+## Part E: step 2 - performance monitor, memory model, and a throughput bug found with them (working tree after v4)
+
+### E.1 Performance monitor and traffic counters
+
+| File | Change |
+|---|---|
+| `src/frontend_module/dependency_resolver.bsv` | New method `busy_flags` (4 bits: load, GEMM, ALU, store). A unit is busy between the cycle its instruction is dispatched and the cycle it completes. Implemented with start/done toggle bits (one writer each), 8 flip-flops in total. |
+| `src/accelerator.bsv` | New method `perf_busy` on `Ifc_accelerator` (adds a 4-bit output port to `mkshaktimaan`). It has no effect on behaviour. |
+| `tb/bram.bsv` | The AXI4 memory model counts data beats and bursts per AXI id (fetch, load, store, CPU). `mkbram_axi4` keeps its old signature (ideal memory); the new `mkbram_axi4_dram` adds the parameters below. |
+| `src/Soc.bsv` | Counts cycles per unit busy, load/GEMM overlap, first/last busy cycle, and prints `PERF key=value` lines after `RESULT`. Execution cycles = last busy cycle - config write cycle + 1. |
+| `software/perf_report.py` | Parses the `PERF` lines and `build_soc/test_info.json` and writes one CSV row per run: cycles, busy cycles per unit, bytes per master, MACs, PE utilisation, GOPS at the assumed clock, operational intensity, achieved GB/s, roofline value and percentage. |
+| `software/gen_code_mem.py` | Counts the array MACs and instructions of each test (`test_info.json`) and takes `--mem-lat`, `--mem-bw`, `--max-cycles`. |
+| `software/regress.sh` | Now reports execution cycles from the counters and writes `build_soc/regression_perf.csv`. |
+
+### E.2 DRAM-like memory model (testbench only)
+
+`mkbram_axi4_dram(..., rd_latency, bytes_per_cycle)` in `tb/bram.bsv`:
+
+- `rd_latency`: cycles between accepting a read address and serving it. Overlapped across the 8 queued read addresses.
+- `bytes_per_cycle`: read plus write data bandwidth shared by both channels (token bucket with a 4-beat allowance). 0 = unlimited.
+- Both 0 is the original ideal memory.
+- Select with `make soc_run SOC_ARGS="--test conv3x3 --mem-lat 30 --mem-bw 25"`. At 400 MHz, 25 bytes/cycle = 10 GB/s and 30 cycles = 75 ns.
+- `make soc_memsweep SOC_ARGS="--test conv3x3 --size 8"` sweeps eight (latency, bandwidth) points into `build_soc/mem_sweep.csv`.
+
+Measurement fix: the testbench CPU used to poll the result every 16 cycles. Every CPU read occupies the fabric's only outstanding-read slot (see E.4), so the polling slowed the accelerator it measured (3x3 conv: 5905 cycles with polling versus 5581 without; with 30-cycle latency 19662 versus 12001). The CPU now polls only after all units have been idle for 256 cycles, then every 2000 cycles.
+
+### E.3 Bug found with the counters: GEMM outputs were serialised to one column per cycle
+
+| | |
+|---|---|
+| Symptom | In a 255-pixel GEMM the array was busy 4116 cycles (16 cycles per pixel) instead of about 300; PE utilisation while the GEMM ran was 6 %. The bottom PE row fired exactly one PE per cycle. |
+| Root cause | The 16 per-column output methods of `mkcompute` all called `send` on one `PulseWire` (my v3 fix for the shared counter). A wire written by several methods makes them conflict, so BSC allows only one column to deliver its result per cycle. The original design had the same effect through a shared register. |
+| Fix (`compute_top.bsv`) | One `PulseWire` per column; the output counter rule fires on the OR of the pulses. |
+| Effect (same measuring method) | 255-pixel GEMM: GEMM busy 4116 -> 825 cycles, total 8511 -> 5209. 3x3 conv 8x8x16: total 11784 -> 5934. Results unchanged (35 of 35 tests pass). |
+
+Remaining GEMM throughput is about 3.2 cycles per pixel for a 1x1 GEMM (ideal: 1). The cause is not yet analysed.
+
+### E.4 Findings about the baseline memory system (measured with the new model)
+
+- **The AXI4 fabric allows one outstanding read per master and one per slave** (`mkFIFOF1` in `fabrics/axi4/AXI4_Fabric.bsv`: `v_f_rd_sjs`, `v_f_rd_mis`). Reads are effectively serialised, so each read burst pays the full memory latency.
+- The load unit issues one burst per 16-byte pixel row (208 bursts for a 3x3 conv on 8x8x16), so loading costs about (latency + 7) cycles per row.
+- Result: the baseline is **latency-bound, not bandwidth-bound**. In the 3x3 conv test, going from ideal memory to 30 cycles latency makes the run 2.2x longer; bandwidth only matters below about 6 bytes/cycle (2.4 GB/s).
+
+### E.5 Verification
+
+`make soc_regress`: all 35 tests pass; `make generate_verilog` succeeds (the generated `mkshaktimaan` has the new `perf_busy` port).
+

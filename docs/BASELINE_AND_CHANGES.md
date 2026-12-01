@@ -149,6 +149,7 @@ or produced wrong results / hung. None of it changes the architectural parameter
 | 5 | `fetch_decode.bsv` | Decoded instructions were written to wires and dropped when the target queue (8 entries) was full; a 9th GEMM was lost. | Per-opcode decode rules feeding FIFOs. | v4 |
 | 6 | `fetch_decode.bsv` | One long instruction burst blocked the single memory read port when decode stalled, deadlocking programs of more than about 25 instructions; next-PC advanced by burst length minus one. | Credit-based fetch (burst only if it fits), correct PC advance. | v4 |
 | 7 | `accelerator.bsv`, `Makefile` | With fewer than 16 active columns the ALU read all 16 banks but consumed only some, and BSC's default implicit conditions made the weight rule wait for all banks: hang. | ALU reads active lanes only; `-aggressive-conditions` for the SoC build and `generate_verilog`. | v4 |
+| 8 | `compute_top.bsv` | The 16 per-column GEMM output methods conflicted (a shared register in the original, a shared pulse wire in my v3 fix), so BSC let only one column deliver a result per cycle: 16 cycles per pixel instead of 1, PE utilisation 6 % while the GEMM ran. Found with the per-unit busy counters. | One pulse wire per column. 255-pixel GEMM: 4116 -> 825 busy cycles. | after v4 |
 
 Arithmetic (the MAC) and the ISA encoding are unchanged; results are bit-exact against the golden model.
 
@@ -170,6 +171,8 @@ Arithmetic (the MAC) and the ISA encoding are unchanged; results are bit-exact a
 | `software/regress.sh` | 35-test regression; results and cycle counts in `build_soc/regression.csv`. All pass. |
 | Verified feature list and limits | Conv 1x1/3x3/5x5/7x7, stride 1/2, padding, accumulation over kernel offsets and channel tiles, 2 output-channel tiles with WBUF reload, partial rows/columns, ReLU/min/max/add, 2x2 max/sum pool, programs up to about 55 instructions. |
 | Measured cycle counts | For example 3x3 conv 8x8x16->16 with ReLU: 11784 cycles; 255-pixel GEMM: 8511 cycles (Bluesim, ideal memory, +/-16 cycles). |
+| Performance monitor | Per-unit busy flags (`perf_busy`, 4 bits, 8 flip-flops in `dependency_resolver.bsv`), per-AXI-master beat and burst counters in the memory model, `PERF` lines, `software/perf_report.py` (CSV with cycles, busy cycles per unit, bytes, MACs, PE utilisation, GOPS, operational intensity, roofline). |
+| DRAM-like memory model | `mkbram_axi4_dram` in `tb/bram.bsv`: read latency and shared bandwidth, selected per run (`--mem-lat`, `--mem-bw`); `software/mem_sweep.sh` / `make soc_memsweep`. Default is the ideal memory. |
 | Generated RTL | `verilog/` regenerated at each checkpoint with BSC 2021.12.1. |
 | Documentation | `README_V2.md`, `docs/CHANGES.md`, `docs/DEPENDENCIES.md`, this file. |
 
@@ -191,8 +194,29 @@ reported as an architecture change, not as a bug fix.
 
 ---
 
-## 5. Not covered yet
+## 5. Baseline findings from the performance monitor and memory model
 
-Frequency, area and power (need synthesis); a DRAM latency/bandwidth model (the memory is an ideal 1 MB BRAM); per-phase cycle
-and AXI beat counters; a layer-to-instruction compiler; ResNet-50 and GCN-Cora programs; tests for stride above 2, non-square
-images, more than 2 input-channel tiles and programs of hundreds of instructions.
+Measured in Bluesim with a 3x3 conv, 8x8x16 -> 16, ReLU (147456 MACs), 400 MHz assumed:
+
+| Memory | Cycles | Load busy | GEMM busy | Store busy | GOPS |
+|---|---|---|---|---|---|
+| ideal | 5581 | 1290 | 3681 | 513 | 21.1 |
+| 15 cycles latency, 10 GB/s | 8791 | 4485 | 3681 | 513 | 13.4 |
+| 30 cycles latency (75 ns), 10 GB/s | 12001 | 7680 | 3681 | 513 | 9.8 |
+| 60 cycles latency, 10 GB/s | 18421 | 14070 | 3681 | 513 | 6.4 |
+| 30 cycles, 2.4 GB/s | 12823 | 7695 | 3681 | 1320 | 9.2 |
+
+- The baseline is **latency-bound**: the AXI4 fabric keeps one read outstanding per master and per slave
+  (`mkFIFOF1` in `fabrics/axi4/AXI4_Fabric.bsv`), and the load unit issues one burst per 16-byte row, so every row costs the
+  full memory latency (about latency + 7 cycles). Bandwidth only matters below about 6 bytes/cycle.
+- The units do not overlap: load, GEMM and store busy cycles add up to the run time (load/GEMM overlap is 0).
+- GEMM runs about 3 cycles per pixel (ideal 1) for a 1x1 GEMM; the cause is not analysed yet. PE utilisation over a whole run is
+  low (a few percent at 30 cycles latency) mainly because loads and stores are serial and latency-bound.
+
+---
+
+## 6. Not covered yet
+
+Frequency, area and power (need synthesis); the cause of the remaining GEMM throughput gap; a layer-to-instruction compiler;
+ResNet-50 and GCN-Cora programs; tests for stride above 2, non-square images, more than 2 input-channel tiles and programs of
+hundreds of instructions.

@@ -30,6 +30,8 @@ Details:
 */
 package bram;
   import BRAMCore :: *;
+  import Vector :: *;
+  import FIFOF :: *;
 	import DReg::*;
 	import Semi_FIFOF        :: *;
 	import AXI4_Types   :: *;
@@ -45,6 +47,7 @@ package bram;
   export Ifc_bram_axi4 (..);
   export Ifc_bram_axi4lite (..);
   export mkbram_axi4;
+  export mkbram_axi4_dram;
   export mkbram_axi4lite;
 
   interface UserInterface#(numeric type addr_width,  numeric type data_width, numeric type index_size);
@@ -113,12 +116,30 @@ package bram;
   interface Ifc_bram_axi4#(numeric type addr_width, numeric type data_width, numeric type user_width,
                                                                            numeric type index_size);
     interface AXI4_Slave_IFC#(addr_width, data_width, user_width) slave;
+    // Traffic counters per AXI id (0..3), counted at the memory: data beats and bursts.
+    method Bit#(32) rd_beats(Bit#(2) id);
+    method Bit#(32) wr_beats(Bit#(2) id);
+    method Bit#(32) rd_bursts(Bit#(2) id);
+    method Bit#(32) wr_bursts(Bit#(2) id);
   endinterface
 
   typedef enum {Idle, Burst} Mem_State deriving(Eq, Bits, FShow);
 
+  // Ideal memory: no added latency, no bandwidth limit.
   module mkbram_axi4#( parameter Integer slave_base, parameter String readfile,
         parameter String modulename )
+        (Ifc_bram_axi4#(addr_width, data_width, user_width, index_size))
+      provisos(
+        Mul#(TDiv#(data_width, TDiv#(data_width, 8)), TDiv#(data_width, 8),data_width)  );
+    let m <- mkbram_axi4_dram(slave_base, readfile, modulename, 0, 0);
+    return m;
+  endmodule
+
+  // DRAM-like memory. rd_latency: cycles between accepting a read address and serving it (overlapped across the
+  // 8 queued read addresses). bytes_per_cycle: read+write data bandwidth shared by both channels (token bucket,
+  // 4-beat burst allowance); 0 = unlimited. Both 0 gives the ideal memory.
+  module mkbram_axi4_dram#( parameter Integer slave_base, parameter String readfile,
+        parameter String modulename, parameter Integer rd_latency, parameter Integer bytes_per_cycle )
         (Ifc_bram_axi4#(addr_width, data_width, user_width, index_size))
       provisos(
         Mul#(TDiv#(data_width, TDiv#(data_width, 8)), TDiv#(data_width, 8),data_width)  );
@@ -133,9 +154,34 @@ package bram;
 		Reg#(AXI4_Wr_Addr	#(addr_width, user_width)) rg_write_packet<-mkRegA(?);
     Wire#(Bool) wr_read_ack <- mkWire();
 
+    function Bit#(2) fn_id(Bit#(4) x) = truncate(x);
+    Integer beat_bytes = valueOf(TDiv#(data_width, 8));
+    Bool bw_on = bytes_per_cycle > 0;
+    Reg#(Bit#(32)) rg_now <- mkReg(0);
+    Reg#(Bit#(16)) rg_credits <- mkReg(fromInteger(4 * beat_bytes));
+    PulseWire pw_rd_beat <- mkPulseWire();
+    PulseWire pw_wr_beat <- mkPulseWire();
+    Vector#(4, Reg#(Bit#(32))) rg_rd_beats <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(32))) rg_wr_beats <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(32))) rg_rd_bursts <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(32))) rg_wr_bursts <- replicateM(mkReg(0));
+
+    (* fire_when_enabled, no_implicit_conditions *)
+    rule rl_bw_update;
+      rg_now <= rg_now + 1;
+      Bit#(16) spent = (pw_rd_beat ? fromInteger(beat_bytes) : 0) + (pw_wr_beat ? fromInteger(beat_bytes) : 0);
+      Bit#(17) nxt = zeroExtend(rg_credits) + fromInteger(bytes_per_cycle) - zeroExtend(spent);
+      Bit#(17) cap = fromInteger(4 * beat_bytes);
+      rg_credits <= (nxt > cap) ? truncate(cap) : truncate(nxt);
+    endrule
+
+    Bool rd_ok = !bw_on || rg_credits >= fromInteger(beat_bytes);
+    // A write beat in the same cycle as a read beat needs credit for both.
+    Bool wr_ok = !bw_on || rg_credits >= (pw_rd_beat ? fromInteger(2 * beat_bytes) : fromInteger(beat_bytes));
+
     // If the request is single then simple send ERR. If it is a burst write request then change
     // state to Burst and do not send response.
-    rule write_request_address_channel(write_state==Idle);
+    rule write_request_address_channel(write_state==Idle && wr_ok);
       let aw <- pop_o (s_xactor.o_wr_addr);
       let w  <- pop_o (s_xactor.o_wr_data);
       dut.write_request(tuple3(aw.awaddr, w.wdata, w.wstrb));
@@ -145,10 +191,13 @@ package bram;
       else
   	  	s_xactor.i_wr_resp.enq (b);
 			rg_write_packet<=aw;
+      pw_wr_beat.send();
+      rg_wr_bursts[fn_id(aw.awid)] <= rg_wr_bursts[fn_id(aw.awid)] + 1;
+      rg_wr_beats[fn_id(aw.awid)] <= rg_wr_beats[fn_id(aw.awid)] + 1;
     endrule
     // if the request is a write burst then keeping popping all the data on the data_channel and
     // send a error response on receiving the last data.
-    rule write_request_data_channel(write_state==Burst);
+    rule write_request_data_channel(write_state==Burst && wr_ok);
       let w  <- pop_o (s_xactor.o_wr_data);
   		let address=axi4burst_addrgen(rg_write_packet.awlen, rg_write_packet.awsize,
             rg_write_packet.awburst, rg_write_packet.awaddr);
@@ -160,18 +209,43 @@ package bram;
 	  	  s_xactor.i_wr_resp.enq (b);
         write_state<= Idle;
       end
+      pw_wr_beat.send();
+      rg_wr_beats[fn_id(rg_write_packet.awid)] <= rg_wr_beats[fn_id(rg_write_packet.awid)] + 1;
     endrule
-    // read first request and send it to the dut. If it is a burst request then change state to
-    // Burst. capture the request type and keep track of counter.
-    rule read_request_first(read_state==Idle);
-		  let ar<- pop_o(s_xactor.o_rd_addr);
-      dut.read_request(ar.araddr);
-      rg_rd_id<= ar.arid;
-      if(ar.arlen!=0)
-        read_state<=Burst;
-      rg_readburst_counter<=0;
-		  rg_read_packet<=ar;
-    endrule
+
+    // Start a read burst: issue the first beat.
+    function Action fn_start_read(AXI4_Rd_Addr#(addr_width, user_width) ar);
+      action
+        dut.read_request(ar.araddr);
+        rg_rd_id<= ar.arid;
+        if(ar.arlen!=0)
+          read_state<=Burst;
+        rg_readburst_counter<=0;
+		    rg_read_packet<=ar;
+        rg_rd_bursts[fn_id(ar.arid)] <= rg_rd_bursts[fn_id(ar.arid)] + 1;
+        rg_rd_beats[fn_id(ar.arid)] <= rg_rd_beats[fn_id(ar.arid)] + 1;
+      endaction
+    endfunction
+
+    if(rd_latency > 0) begin
+      FIFOF#(Tuple2#(AXI4_Rd_Addr#(addr_width, user_width), Bit#(32))) ff_ar <- mkSizedFIFOF(8);
+      rule rl_ar_delay;
+        let ar <- pop_o(s_xactor.o_rd_addr);
+        ff_ar.enq(tuple2(ar, rg_now + fromInteger(rd_latency)));
+      endrule
+      rule read_request_first(read_state==Idle && tpl_2(ff_ar.first) <= rg_now);
+        ff_ar.deq();
+        fn_start_read(tpl_1(ff_ar.first));
+      endrule
+    end
+    else begin
+      // read first request and send it to the dut. If it is a burst request then change state to
+      // Burst. capture the request type and keep track of counter.
+      rule read_request_first(read_state==Idle);
+		    let ar<- pop_o(s_xactor.o_rd_addr);
+        fn_start_read(ar);
+      endrule
+    end
     // incase of burst read,  generate the new address and send it to the dut untill the burst
     // count has been reached.
     rule read_request_burst(read_state==Burst && wr_read_ack);
@@ -183,11 +257,13 @@ package bram;
         rg_read_packet.araddr<=address;
         rg_readburst_counter<= rg_readburst_counter+1;
         dut.read_request(address);
+        rg_rd_beats[fn_id(rg_read_packet.arid)] <= rg_rd_beats[fn_id(rg_read_packet.arid)] + 1;
       end
     endrule
-    // get data from the memory. shift,  truncate, duplicate based on the size and offset.
-    rule read_response;
+    // get data from the memory. Gated by the bandwidth budget: a held-back response also holds back the next request.
+    rule read_response(rd_ok);
       wr_read_ack<=True;
+      pw_rd_beat.send();
       let {err, data0}<-dut.read_response;
       AXI4_Rd_Data#(data_width, user_width) r = AXI4_Rd_Data {rresp: AXI4_OKAY, rdata: data0 ,
         rlast:rg_readburst_counter==rg_read_packet.arlen, ruser: 0, rid:rg_read_packet.arid};
@@ -195,6 +271,10 @@ package bram;
       s_xactor.i_rd_data.enq(r);
     endrule
     interface slave = s_xactor.axi_side;
+    method Bit#(32) rd_beats(Bit#(2) id) = rg_rd_beats[id];
+    method Bit#(32) wr_beats(Bit#(2) id) = rg_wr_beats[id];
+    method Bit#(32) rd_bursts(Bit#(2) id) = rg_rd_bursts[id];
+    method Bit#(32) wr_bursts(Bit#(2) id) = rg_wr_bursts[id];
   endmodule
 
   interface Ifc_bram_axi4lite#(numeric type addr_width, numeric type data_width, numeric type user_width,

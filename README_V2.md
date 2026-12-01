@@ -13,13 +13,15 @@ Companion documents:
 
 ---
 
-## 1. Checkpoints (3 commits, 3 tags)
+## 1. Checkpoints (tags)
 
 | Tag | Commit | State | Use it when |
 |---|---|---|---|
 | `v1-original` | 1 | Untouched upstream code (`d3e240c`). Dependencies are **not** included (upstream fetches them with `manager.sh`). | You want the pristine reference. |
 | `v2-rtl-generation` | 2 | Your edits before the SoC work: `make generate_verilog` succeeds with BSC 2021.12.1 and the generated RTL is committed in `verilog/`. Dependencies vendored. `src/Soc.bsv` does **not** compile here. | You want the original architecture and RTL, with a compiler that works. |
-| `v3-soc-sim` (= `main`) | 3 | Adds a working SoC testbench with self-checking PASS/FAIL, a test generator, and RTL back-pressure fixes. Regenerated RTL in `verilog/`. | You want to simulate and measure. |
+| `v3-soc-sim` | 3 | Adds a working SoC testbench with self-checking PASS/FAIL, a test generator, and RTL back-pressure fixes. Regenerated RTL in `verilog/`. | You want to simulate and measure. |
+| `v4-isa-verified` | 4 | Fixes found while verifying the full ISA (strides, multi-tile convolutions, pooling); 35-test regression. | You want a verified functional baseline. |
+| `v5-perf-monitor` (= `main`) | 5 | Performance monitor, traffic counters, CSV output, DRAM-like memory model, fix for the 16x GEMM output serialisation. | You want to measure cycles, GOPS and roofline. |
 
 Jump between them:
 
@@ -27,7 +29,7 @@ Jump between them:
 git tag -l                                  # list checkpoints
 git switch --detach v1-original             # look at / build the original
 git switch --detach v2-rtl-generation       # original architecture + working RTL generation
-git switch main                             # latest (v3-soc-sim)
+git switch main                             # latest (v5-perf-monitor)
 
 git switch -c my-experiment v2-rtl-generation   # start a branch from a checkpoint
 git diff --stat v1-original v2-rtl-generation   # what changed between checkpoints
@@ -131,6 +133,35 @@ the result (poll interval 16 cycles, so +/-16 cycles accuracy). Timeout: 200000 
 
 ---
 
+### 3.4 Performance counters, CSV output and the memory model
+
+Every run prints `PERF key=value` lines after `RESULT`. `software/perf_report.py` turns them (plus `build_soc/test_info.json`,
+written by the generator) into a table or a CSV row:
+
+```bash
+make soc_run SOC_ARGS="--test conv3x3 --size 8"
+python3 software/perf_report.py --label conv3x3_8x8                 # table on stdout
+python3 software/perf_report.py --label conv3x3_8x8 --csv build_soc/perf.csv --quiet   # append a CSV row
+```
+
+Reported: execution cycles (config write to last unit finishing), busy cycles per unit (load, GEMM, ALU, store; a unit is busy
+while an instruction is in flight), load/GEMM overlap, bytes per AXI master counted at the memory (fetch, load, store), MACs,
+PE utilisation, GOPS and operational intensity at the assumed 400 MHz, achieved GB/s, and the roofline value for the assumed
+10 GB/s. Time conversion and roofline use `--freq-mhz` and `--dram-gbps` (assumptions, see docs/BASELINE_AND_CHANGES.md).
+
+Memory model: by default the memory is ideal (no latency, unlimited bandwidth). A DRAM-like behaviour is selected per run:
+
+```bash
+make soc_run SOC_ARGS="--test conv3x3 --size 8 --mem-lat 30 --mem-bw 25"   # 30 cycles latency, 25 B/cycle = 10 GB/s at 400 MHz
+make soc_memsweep SOC_ARGS="--test conv3x3 --size 8"                       # 8 (latency, bandwidth) points -> build_soc/mem_sweep.csv
+```
+
+`--mem-lat` is the number of cycles between accepting a read address and serving it; `--mem-bw` is the data bandwidth shared by
+reads and writes in bytes per cycle (0 = unlimited). The execution-cycle metric is not affected by the testbench CPU: it polls
+only after the accelerator has been idle for 256 cycles and then every 2000 cycles.
+
+---
+
 ## 4. Architecture (as implemented)
 
 ```
@@ -215,9 +246,10 @@ All of the following are verified bit-exact against a Python golden model by `ma
 | Multi-instruction programs of up to about 55 instructions, several STOREs | yes |
 | Signed INT8 data (inputs -8..7, weights -4..3) | yes |
 
-Typical results (Bluesim, ideal memory, cycles to first poll that saw the result, +/-16): 3x3 conv 8x8x16->16 with ReLU
-11784 cycles (147k MACs, about 12.5 MAC/cycle), 255-pixel GEMM 8511, conv1-like 7x7/s2 (3->8 channels, 7x7 input) 9156.
-See `build_soc/regression.csv` after `make soc_regress`.
+Typical results (Bluesim, ideal memory, execution cycles from the performance counters; full table in `build_soc/regression_perf.csv`):
+3x3 conv 8x8x16->16 with ReLU 5581 cycles (147k MACs, 26 MAC/cycle, 21.1 GOPS at the assumed 400 MHz), 255-pixel GEMM 4784,
+conv1-like 7x7/s2 (3->8 channels, 7x7 input) 5381. With 30 cycles memory latency the 3x3 conv takes 12001 cycles (9.8 GOPS); see
+section 3.4 and docs/BASELINE_AND_CHANGES.md section 5.
 
 Limits (ISA/encoding, not bugs):
 
@@ -234,7 +266,7 @@ Limits (ISA/encoding, not bugs):
 
 Not yet tested: stride > 2, non-square images, kernels other than 1/3/5/7, more than 2 input-channel tiles, OBUF2, negative
 preload data coming from DRAM, double-buffered overlap of load and compute, ALU shift, programs of hundreds of instructions.
-The memory model is 1 MB with ideal BRAM timing (`tb/bram.bsv`); no DRAM latency/bandwidth model. Cycle counts are
+The memory model is 1 MB; ideal BRAM timing by default, optional latency/bandwidth limits (section 3.4). Cycle counts are
 RTL-level (Bluesim); no frequency/area/power.
 
 ---
@@ -248,8 +280,7 @@ RTL-level (Bluesim); no frequency/area/power.
 
 **v3 (array fix only):** the array no longer stalls, but the ALU write-back, the instruction decode and the fetch unit
 still had bugs (see CHANGES.md part D): ReLU/pooling had no effect, instructions were dropped when a queue was full, programs
-of more than about 25 instructions deadlocked, and fewer than 16 active output columns hung. These are fixed in the
-working tree after v3 (step 1 of the plan); until committed as a new tag, the commands above need these fixes.
+of more than about 25 instructions deadlocked, and fewer than 16 active output columns hung. These are fixed in v4 and v5.
 
 **Still needed before real workloads** (the array dataflow itself needs no further change as far as is known):
 
