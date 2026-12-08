@@ -1,0 +1,7 @@
+workload,dram_gbps,layers,gmacs,useful_gmacs,ideal_mb,baseline_mb,traffic_inflation,oi_ideal,oi_baseline,mem_bound_layers_base,bound_time_ms_ideal,bound_time_ms_baseline,eff_gops_ideal,eff_gops_baseline,pct_of_peak_baseline
+ResNet-50,6.4,54,4.089,4.0892,52.2,347.42,6.66,156.7,23.5,38,45.228,67.131,180.8,121.8,59.5
+GCN-Cora (dense A),6.4,4,0.231,0.0014,18.8,22.05,1.17,24.6,21.0,4,2.938,3.445,157.3,134.1,65.5
+ResNet-50,10.0,54,4.089,4.0892,52.2,347.42,6.66,156.7,23.5,23,45.113,52.637,181.3,155.4,75.9
+GCN-Cora (dense A),10.0,4,0.231,0.0014,18.8,22.05,1.17,24.6,21.0,1,2.918,2.924,158.4,158.1,77.2
+ResNet-50,12.8,54,4.089,4.0892,52.2,347.42,6.66,156.7,23.5,13,45.068,49.115,181.5,166.5,81.3
+GCN-Cora (dense A),12.8,4,0.231,0.0014,18.8,22.05,1.17,24.6,21.0,1,2.918,2.921,158.4,158.2,77.2
