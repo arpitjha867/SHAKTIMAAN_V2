@@ -12,6 +12,8 @@ Tests (--test):
   conv_cin32   3x3 conv with 32 input channels: accumulation over channel tiles (weights reloaded)
   relu         GEMM + ALU ReLU only
   pool         GEMM + ReLU + 2x2 max-pool
+  gcn          one GCN layer on a small graph in two runs: --stage 1 is T = X*W, --stage 2 is ReLU(A*T_q)
+               (T_q = T saturated to int8 by the host, as the ALU cannot requantise)         [--nodes N<=16]
 Memory map (must match src/Soc.bsv): base 0x00800000, 16 bytes per line.
 """
 import argparse
@@ -331,6 +333,52 @@ def test_relu(a, rnd):
     return t
 
 
+def gcn_data(nodes, seed):
+    """Small graph, binary features, weights; returns (A, X, W, T, Tq, O) with int lists (K = 16 padded)."""
+    rnd = random.Random(seed)
+    n = nodes
+    adj = [[1 if i == j else 0 for j in range(16)] for i in range(16)]    # self loops
+    for i in range(n):
+        for j in range(i + 1, n):
+            if rnd.random() < 0.2:
+                adj[i][j] = adj[j][i] = 1
+    for i in range(16):
+        for j in range(16):
+            if i >= n or j >= n:
+                adj[i][j] = 0
+    x = [[1 if (i < n and rnd.random() < 0.3) else 0 for _ in range(16)] for i in range(16)]
+    w = rnd_rows(rnd, ROWS, -4, 3)
+    t = [[sum(x[i][k] * w[k][c] for k in range(16)) for c in range(16)] for i in range(16)]
+    tq = [[max(-128, min(127, v)) for v in row] for row in t]
+    o = [[max(0, sum(adj[i][j] * tq[j][c] for j in range(16))) for c in range(16)] for i in range(16)]
+    return adj, x, w, t, tq, o
+
+
+def test_gcn(a):
+    t = Test()
+    n = a.nodes
+    adj, x, w, tmat, tq, o = gcn_data(n, a.seed)
+    if a.stage == 1:
+        t.put_bytes(INP, x[:n])
+        t.put_bytes(WGT, w)
+        t.add(OP_LOAD, 0, mem_params(INP, IBUF_START, 1, n, ROWS, 16, 16, 1))
+        t.add(OP_LOAD, PUSH_NEXT, mem_params(WGT, WBUF_START, 1, ROWS, COLS, 16, 16, 1))
+        t.add(OP_GEMM, POP_PREV | PUSH_NEXT, gemm_params(0, 0, 0, 1, n))
+        t.add(OP_ALU, POP_PREV | PUSH_NEXT, alu_params(ALU_ADD, 0, 0, 1, n, 1, 1, n, 1, 1))
+        t.add(OP_STORE, POP_PREV, mem_params(OUT, OBUF1_START, 1, n, COLS, 16, 16, 0))
+        t.expect(tmat[:n])
+    else:
+        t.put_bytes(INP, adj[:n])
+        t.put_bytes(WGT, tq)
+        t.add(OP_LOAD, 0, mem_params(INP, IBUF_START, 1, n, ROWS, 16, 16, 1))
+        t.add(OP_LOAD, PUSH_NEXT, mem_params(WGT, WBUF_START, 1, ROWS, COLS, 16, 16, 1))
+        t.add(OP_GEMM, POP_PREV | PUSH_NEXT, gemm_params(0, 0, 0, 1, n))
+        t.add(OP_ALU, POP_PREV | PUSH_NEXT, alu_params(ALU_MAX, 0, 0, 1, n, 1, 1, n, 1, 1, use_imm=1, imm=0))
+        t.add(OP_STORE, POP_PREV, mem_params(OUT, OBUF1_START, 1, n, COLS, 16, 16, 0))
+        t.expect(o[:n])
+    return t
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", default="gemm1x1")
@@ -345,6 +393,8 @@ def main():
     ap.add_argument("--cin-tiles", type=int, default=1)
     ap.add_argument("--cout-tiles", type=int, default=1)
     ap.add_argument("--pool", default="none", help="conv: none | max | sum (2x2, stride 2)")
+    ap.add_argument("--nodes", type=int, default=16, help="gcn test: number of graph nodes (<= 16)")
+    ap.add_argument("--stage", type=int, default=1, help="gcn test: 1 = X*W, 2 = ReLU(A*T_q)")
     ap.add_argument("--alu", default="max", help="alu test: max | min | add")
     ap.add_argument("--imm", type=int, default=0, help="alu test: immediate 0..255")
     ap.add_argument("--seed", type=int, default=1)
@@ -364,6 +414,8 @@ def main():
         t = test_relu(a, rnd)
     elif name == "alu":
         t = test_alu(a, rnd)
+    elif name == "gcn":
+        t = test_gcn(a)
     elif name == "conv" or name in presets:
         for key, val in presets.get(name, {}).items():
             setattr(a, key.replace("-", "_"), val)

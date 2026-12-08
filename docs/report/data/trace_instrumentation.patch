@@ -1,0 +1,108 @@
+--- a/src/frontend_module/dependency_resolver.bsv	2026-12-01 00:00:48.669522536 +0530
++++ b/src/frontend_module/dependency_resolver.bsv	2026-12-08 15:02:37.811588195 +0530
+@@ -192,6 +192,7 @@
+     interface Get ifc_get_load_instruction;
+       method ActionValue#(Load_params) get if(fn_resolve_next_pop(ff_load_queue, ff_gemm_to_load));
+         ff_load_params.deq();
++        $display($time, " T START LOAD");
+         rg_start_ld <= ~rg_start_ld;
+ 	load_dispatch <= ff_load_queue.first.pop_next_dep;
+         return ff_load_params.first;
+@@ -202,6 +203,7 @@
+       method Action put(Bool complete);
+         fn_push_next(ff_load_queue, ff_load_to_gemm);
+         ff_load_queue.deq();
++        $display($time, " T DONE LOAD");
+         rg_done_ld <= ~rg_done_ld;
+       endmethod
+     endinterface
+@@ -209,6 +211,7 @@
+     interface Get ifc_get_store_instruction;
+       method ActionValue#(Store_params) get if(fn_resolve_prev_pop(ff_store_queue, ff_alu_to_store));
+         ff_store_params.deq();
++        $display($time, " T START STORE");
+         rg_start_st <= ~rg_start_st;
+ 	store_dispatch <= ff_store_queue.first.pop_prev_dep;
+         return ff_store_params.first;
+@@ -219,6 +222,7 @@
+       method Action put(Bool complete);
+ 				fn_push_prev(ff_store_queue, ff_store_to_alu);
+         ff_store_queue.deq();
++        $display($time, " T DONE STORE");
+         rg_done_st <= ~rg_done_st;
+       endmethod
+     endinterface
+@@ -228,6 +232,7 @@
+         if(fn_resolve_prev_pop(ff_gemm_queue, ff_load_to_gemm) &&
+            fn_resolve_next_pop(ff_gemm_queue, ff_alu_to_gemm));
+         ff_gemm_params.deq();
++        $display($time, " T START GEMM");
+         rg_start_gm <= ~rg_start_gm;
+ 	gemm_load_dispatch <= ff_gemm_queue.first.pop_prev_dep;
+ 	gemm_alu_dispatch <= ff_gemm_queue.first.pop_next_dep;
+@@ -240,6 +245,7 @@
+         fn_push_prev(ff_gemm_queue, ff_gemm_to_load);
+         fn_push_next(ff_gemm_queue, ff_gemm_to_alu);
+         ff_gemm_queue.deq();
++        $display($time, " T DONE GEMM");
+         rg_done_gm <= ~rg_done_gm;
+       endmethod
+     endinterface
+@@ -249,6 +255,7 @@
+         if(fn_resolve_prev_pop(ff_alu_queue, ff_gemm_to_alu) &&
+            fn_resolve_next_pop(ff_alu_queue, ff_store_to_alu));
+         ff_alu_params.deq();
++        $display($time, " T START ALU");
+         rg_start_al <= ~rg_start_al;
+ 	talu_gemm_dispatch <= ff_alu_queue.first.pop_prev_dep;
+ 	talu_store_dispatch <= ff_alu_queue.first.pop_next_dep;
+@@ -261,6 +268,7 @@
+         fn_push_prev(ff_alu_queue, ff_alu_to_gemm);
+         fn_push_next(ff_alu_queue, ff_alu_to_store);
+         ff_alu_queue.deq();
++        $display($time, " T DONE ALU");
+         rg_done_al <= ~rg_done_al;
+       endmethod
+     endinterface
+--- a/src/compute_module/systolic.bsv	2026-11-23 22:51:19.289704333 +0530
++++ b/src/compute_module/systolic.bsv	2026-12-08 15:02:37.811796925 +0530
+@@ -65,9 +65,9 @@
+   //endmodule
+ 
+   (*synthesize*)
+-  module mkmac_ws#(parameter Bit#(8) coordinate)(Ifc_intMul_WS#(`INWIDTH,`OUTWIDTH));
++  module mkmac_ws#(parameter Bit#(8) coordinate, parameter Bit#(8) colc)(Ifc_intMul_WS#(`INWIDTH,`OUTWIDTH));
+     let ifc();
+-    mkintMulWS#(coordinate) inst(ifc);
++    mkintMulWS#(coordinate, colc) inst(ifc);
+     return ifc;
+   endmodule
+ 
+@@ -83,7 +83,7 @@
+       Ifc_intMul_WS#(in_width, out_width) intArray[vnRow][vnCol];
+       for(Integer i = 0; i < vnRow; i=i+1) begin
+         for(Integer j = 0; j < vnCol; j=j+1) begin
+-          intArray[i][j] <- mkmac_ws(fromInteger(vnRow-i));
++          intArray[i][j] <- mkmac_ws(fromInteger(vnRow-i), fromInteger(j));
+         end
+       end
+       
+--- a/src/compute_module/intMul_WS.bsv	2026-12-01 00:29:40.684237112 +0530
++++ b/src/compute_module/intMul_WS.bsv	2026-12-08 15:16:14.510226859 +0530
+@@ -81,7 +81,7 @@
+ //    return (inst1);
+ //  endmodule
+  
+-  module mkintMulWS#(parameter Bit#(8) coord)(Ifc_intMul_WS#(in_width, out_width))
++  module mkintMulWS#(parameter Bit#(8) coord, parameter Bit#(8) colc)(Ifc_intMul_WS#(in_width, out_width))
+     provisos(
+              Add#(a__, in_width, out_width)
+             );
+@@ -130,6 +130,7 @@
+   interface Get subifc_get_acc;
+     method ActionValue#(Bit#(out_width)) get;
+       ff_east.enq(ff_west.first);
++      $display($time, " T PE %0d %0d", 16-rg_coord, colc);
+       ff_input_acc.deq;
+       ff_west.deq;
+ 			return acc_output;
