@@ -210,3 +210,16 @@ Remaining GEMM throughput is about 3.2 cycles per pixel for a 1x1 GEMM (ideal: 1
 
 `make soc_regress`: all 35 tests pass; `make generate_verilog` succeeds (the generated `mkshaktimaan` has the new `perf_busy` port).
 
+
+---
+
+## Part F: enhancement 1 - skewed input injection (branch `enh/skewed-injection`, tag `v8-skewed-injection`)
+
+Not part of the baseline (`main`, v7). It removes the "about 3 cycles per pixel" GEMM limit measured in the baseline.
+
+| | |
+|---|---|
+| Cause | `rl_generate_inp_addr` sent each pixel to all 16 array rows in the same cycle, but the partial-sum wave needs about 16 cycles to reach row 15. The small queues of the lower rows filled and blocked the generator (7-8 pixels per 21 cycles). The same happened for the old-sum reads of `preload_output` across columns. |
+| Change (`compute_top.bsv`) | The generator enqueues one request into a skew chain. Row i receives it i cycles after row 0 (`ff_inp_skew`, rule `rl_skew_inp`); column j receives the old-sum request j cycles after column 0 (`ff_old_skew`, rule `rl_skew_old`). Arithmetic, ISA and traffic are unchanged. |
+| Verification | 35 of 35 regression tests PASS; load, store and fetch bytes identical to the baseline in all 35 runs; GCN stages 1 and 2 PASS. |
+| Result | 255-pixel GEMM busy 825 -> 322 cycles (about 1 cycle per pixel + 66 fixed); 128-pixel preload GEMM 824 -> 246. 3x3 conv 8x8x16: 5581 -> 3279 cycles (21.1 -> 36.0 GOPS); at 30-cycle memory latency 12001 -> 9699. Sum of the 35 regression runs: 137 528 -> 89 091 cycles (1.54x). Data: `docs/roofline/data/skew_regression.csv` (baseline: `measured_regression.csv`). |

@@ -99,9 +99,12 @@ package compute_top;
     // Elastic request queues: the generator stalls instead of dropping requests when a consumer is slow.
     Vector#(nRow, FIFOF#(SRAMKRdReq#(if_index))) ff_inp_req <- replicateM(mkFIFOF());
 		Vector#(nRow, Reg#(Bool)) rg_valid_row <- replicateM(mkReg(False));
+    // Skew chains: row i / column j receive their request i / j cycles after row 0 / column 0 (systolic wavefront).
+    Vector#(nRow, FIFOF#(SRAMKRdReq#(if_index))) ff_inp_skew <- replicateM(mkFIFOF());
 
 		Reg#(Bit#(of_index)) rg_old_out_addr <- mkReg(?);
     Vector#(nCol, FIFOF#(SRAMKRdReq#(of_index))) ff_old_req <- replicateM(mkFIFOF());
+    Vector#(nCol, FIFOF#(SRAMKRdReq#(of_index))) ff_old_skew <- replicateM(mkFIFOF());
 
 		Reg#(Dim1) rg_new_out_cntr <- mkReg(0);
 
@@ -167,19 +170,32 @@ package compute_top;
         rg_inp_col_addr <= rg_inp_col_addr + zeroExtend(params.stride_w);
       end
 
-      for(Integer i=0; i<rows; i=i+1)begin
-        ff_inp_req[i].enq(SRAMKRdReq{index: rg_inp_col_addr, valid: True,
-                                     pad_zero: lv_pad_zero || fromInteger(i) >= params.active_rows});
-      end
+      ff_inp_skew[0].enq(SRAMKRdReq{index: rg_inp_col_addr, valid: True, pad_zero: lv_pad_zero});
 
       if(params.preload_output)begin
         rg_old_out_addr <= rg_old_out_addr + 1;
-        for(Integer j=0; j<cols; j=j+1)begin
-          if(rg_valid_col[j])
-            ff_old_req[j].enq(SRAMKRdReq{index: rg_old_out_addr, valid: True, pad_zero: ?});
-        end
+        ff_old_skew[0].enq(SRAMKRdReq{index: rg_old_out_addr, valid: True, pad_zero: ?});
       end
     endrule
+
+    for(Integer i=0; i<rows; i=i+1)begin
+      rule rl_skew_inp;
+        let r = ff_inp_skew[i].first;
+        ff_inp_skew[i].deq();
+        ff_inp_req[i].enq(SRAMKRdReq{index: r.index, valid: True,
+                                     pad_zero: r.pad_zero || fromInteger(i) >= validValue(rg_params).active_rows});
+        if(i < rows-1) ff_inp_skew[i+1].enq(r);
+      endrule
+    end
+
+    for(Integer j=0; j<cols; j=j+1)begin
+      rule rl_skew_old;
+        let r = ff_old_skew[j].first;
+        ff_old_skew[j].deq();
+        if(rg_valid_col[j]) ff_old_req[j].enq(r);
+        if(j < cols-1) ff_old_skew[j+1].enq(r);
+      endrule
+    end
  
     Vector#(nRow, Put#(Bit#(in_width))) ifc_put_input;
     for(Integer i=0; i<rows; i=i+1)begin
