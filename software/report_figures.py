@@ -118,6 +118,57 @@ def fig_architecture(out):
     plt.close(fig)
 
 
+def fig_architecture_simple(out):
+    from matplotlib.patches import Circle
+    fig, ax = plt.subplots(figsize=(13, 7.2))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 60)
+    ax.axis("off")
+
+    def blk(x, y, w, h, text, fc, num=None, fs=13):
+        box(ax, x, y, w, h, text, fc, fs, weight="bold", lw=1.4)
+        if num:
+            ax.add_patch(Circle((x + 0.2, y + h), 1.7, fc="#c0392b", ec="white", lw=1.5, zorder=5))
+            ax.text(x + 0.2, y + h, str(num), color="white", ha="center", va="center", fontsize=12, weight="bold", zorder=6)
+
+    blk(2, 40, 17, 10, "Host CPU", C_SOC, 1)
+    blk(2, 8, 17, 14, "Memory\n(DRAM)", C_SOC)
+    blk(22, 8, 6, 42, "AXI\nbus", C_SOC, fs=11)
+    arrow(ax, (19, 45), (22, 45), "", lw=1.8)
+    arrow(ax, (19, 15), (22, 15), "", lw=1.8, both=True)
+
+    ax.add_patch(FancyBboxPatch((32, 1.5), 66, 56, boxstyle="round,pad=0.2,rounding_size=1.0", fc="none", ec="k", lw=2.2))
+    ax.text(65, 58.3, "SHAKTIMAAN accelerator", ha="center", fontsize=13, weight="bold")
+    arrow(ax, (28, 30), (32, 30), "", lw=2.2, both=True)
+
+    blk(36, 46, 20, 8, "Fetch + Decode", C_FRONT, 2)
+    blk(61, 46, 28, 8, "Dependency Resolver", C_FRONT, 3)
+    arrow(ax, (56, 50), (61, 50), "", lw=1.8)
+
+    blk(36, 31, 16, 9, "LOAD", C_UNIT, 4)
+    blk(58, 31, 16, 9, "Tensor ALU", C_ALU, 8)
+    blk(80, 31, 16, 9, "STORE", C_UNIT, 9)
+    ax.plot([75, 75], [46, 43], color="k", lw=1.4, ls="--")
+    ax.plot([44, 88], [43, 43], color="k", lw=1.4, ls="--")
+    for x in (44, 66, 88):
+        ax.annotate("", xy=(x, 40.3), xytext=(x, 43), arrowprops=dict(arrowstyle="-|>", lw=1.4, ls="--"))
+
+    blk(36, 18, 16, 9, "IBUF / WBUF", C_BUF, 5)
+    blk(58, 18, 16, 9, "OBUF", C_BUF, 7)
+    arrow(ax, (44, 31), (44, 27.3), "", lw=1.8)
+
+    blk(36, 3, 38, 10, "PE Array 16 x 16", C_ARR, 6)
+    arrow(ax, (44, 18), (44, 13.3), "", lw=1.8)
+    arrow(ax, (66, 13), (66, 17.7), "", lw=1.8)
+    arrow(ax, (66, 27), (66, 30.7), "", lw=1.8, both=True)
+    ax.plot([74, 88], [22.5, 22.5], color="k", lw=1.8)
+    arrow(ax, (88, 22.5), (88, 30.7), "", lw=1.8)
+
+    ax.text(91, 12, "numbers = order\nof the example", fontsize=10, ha="center", style="italic")
+    fig.savefig(os.path.join(out, "architecture_simple.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
 def fig_pe(out):
     fig, ax = plt.subplots(figsize=(11, 6.2))
     ax.set_xlim(0, 112)
@@ -520,15 +571,124 @@ def fig_eff_bw(out):
     plt.close(fig)
 
 
+def fig_dataflows(out):
+    fig, axs = plt.subplots(1, 4, figsize=(15, 4.2))
+    BL, RD, OR, GR = "tab:blue", "tab:red", "tab:orange", "tab:green"
+
+    def grid(ax, label, fc, n=3):
+        ax.set_xlim(0, 10)
+        ax.set_ylim(-1.6, 10)
+        ax.axis("off")
+        pos = {}
+        for i in range(n):
+            for j in range(n):
+                x, y = 1.8 + 2.4 * j, 6.4 - 2.4 * i
+                ax.add_patch(Rectangle((x, y), 1.4, 1.4, fc=fc, ec="k"))
+                ax.text(x + 0.7, y + 0.7, label, ha="center", va="center", fontsize=10, weight="bold")
+                pos[(i, j)] = (x, y)
+        return pos
+
+    def harrows(ax, pos, col, n=3):
+        for i in range(n):
+            for j in range(n - 1):
+                x, y = pos[(i, j)]
+                arrow(ax, (x + 1.4, y + 0.7), (x + 2.4, y + 0.7), "", color=col, lw=1.8)
+
+    def varrows(ax, pos, col, n=3, up=False):
+        for j in range(n):
+            for i in range(n - 1):
+                x, y = pos[(i, j)]
+                a, b = (y, y - 1.0) if not up else (y - 1.0, y)
+                arrow(ax, (x + 0.7, a), (x + 0.7, b), "", color=col, lw=1.8)
+
+    ax = axs[0]
+    pos = grid(ax, "W", "#fde9c9")
+    harrows(ax, pos, BL)
+    varrows(ax, pos, RD)
+    ax.set_title("Weight stationary (WS)", fontsize=11, weight="bold")
+    ax.text(5, -1.1, "W stays; inputs  >  ; partial sums  v", ha="center", fontsize=9)
+
+    ax = axs[1]
+    pos = grid(ax, "\u03a3", "#e3f1d8")
+    harrows(ax, pos, BL)
+    varrows(ax, pos, OR)
+    ax.set_title("Output stationary (OS)", fontsize=11, weight="bold")
+    ax.text(5, -1.1, "sum stays; inputs  >  ; weights  v", ha="center", fontsize=9)
+
+    ax = axs[2]
+    pos = grid(ax, "row", "#dbe9f6")
+    harrows(ax, pos, OR)
+    for i in range(1, 3):
+        for j in range(2):
+            x, y = pos[(i, j)]
+            arrow(ax, (x + 1.4, y + 1.4), (x + 2.4, y + 2.4), "", color=BL, lw=1.6, ls="--")
+    varrows(ax, pos, RD)
+    ax.set_title("Row stationary (RS, Eyeriss)", fontsize=11, weight="bold")
+    ax.text(5, -1.1, "filter row  > ; ifmap row  / ; partial sums  v", ha="center", fontsize=9)
+
+    ax = axs[3]
+    ax.set_xlim(0, 10)
+    ax.set_ylim(-1.6, 10)
+    ax.axis("off")
+    for i in range(3):
+        for j in range(3):
+            ax.add_patch(Rectangle((0.6 + 1.5 * j, 6.4 - 1.5 * i), 1.1, 1.1, fc="#f6d5d5", ec="k"))
+    ax.add_patch(Rectangle((0.3, 3.1), 4.9, 5.0, fc="none", ec="k", lw=1.6))
+    ax.text(2.75, 8.4, "one PE array", ha="center", fontsize=9)
+    for k, (txt, y) in enumerate((("WS / OS systolic", 7.4), ("SIMD (1 x C_S)", 5.4), ("Adder tree (RADT)", 3.4))):
+        box(ax, 6.0, y, 3.9, 1.3, txt, "#eadcf4", 9, weight="bold")
+        arrow(ax, (5.2, 5.6), (6.0, y + 0.65), "", lw=1.2)
+    ax.set_title("Mode-switchable engine (TRINE)", fontsize=11, weight="bold")
+    ax.text(5, -1.1, "same PEs, mode picked at run time", ha="center", fontsize=9)
+    fig.suptitle("Dataflows: what stays in the PE (stationary) and what moves   [blue = inputs, orange = weights, red = partial sums]", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, "dataflows.png"), dpi=130)
+    plt.close(fig)
+
+
+def fig_ws_reuse(out):
+    rn = {r["layer"]: r for r in load_csv(os.path.join(ROOT, "docs/roofline/resnet50_layers.csv"))}
+    gc = {r["layer"]: r for r in load_csv(os.path.join(ROOT, "docs/roofline/gcn_cora_layers.csv"))}
+    items = [("conv1", rn), ("conv2_1b", rn), ("conv4_2b", rn), ("conv5_2b", rn), ("fc", rn), ("gcn1_XW", gc), ("gcn1_AH", gc)]
+    labels, ppt, e3, e1 = [], [], [], []
+    for n, d in items:
+        r = d[n]
+        h, w, k, st = int(r["h"]), int(r["w"]), int(r["k"]), int(r["s"])
+        ho = (h + 2 * (k // 2) - k) // st + 1
+        wo = (w + 2 * (k // 2) - k) // st + 1
+        px = ho * wo / int(r["tiles"])
+        labels.append(n)
+        ppt.append(px)
+        e3.append(100 * px / (66 + 3 * px))
+        e1.append(100 * px / (66 + px))
+    x = np.arange(len(labels))
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.bar(x - 0.2, e3, 0.4, color="tab:red", label="baseline pipeline (66 + 3 x pixels)")
+    ax.bar(x + 0.2, e1, 0.4, color="tab:green", label="ideal pipeline (66 + 1 x pixels)")
+    for i, v in enumerate(ppt):
+        ax.text(i, max(e1[i], e3[i]) + 2, "%.0f px" % v, ha="center", fontsize=8)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=9)
+    ax.set_ylabel("GEMM efficiency (%)")
+    ax.set_ylim(0, 85)
+    ax.set_title("Weight-stationary cost: pixels per weight load decide how well the 66-cycle weight load is amortised", fontsize=9)
+    ax.legend(fontsize=8)
+    ax.grid(True, axis="y", alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, "ws_reuse.png"), dpi=130)
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(ROOT, "docs/report/figures"))
-    ap.add_argument("--only", default="arch,walk,roofline")
+    ap.add_argument("--only", default="arch,walk,roofline,dataflow")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     only = set(a.only.split(","))
     if "arch" in only:
         fig_architecture(a.out)
+        fig_architecture_simple(a.out)
         fig_pe(a.out)
         fig_isa(a.out)
         fig_array_dataflow(a.out)
@@ -538,6 +698,9 @@ def main():
                                               "GCN example, run 2: O = ReLU(A x T_q) (5 instructions)"], "gcn_timeline.png")
         fig_wavefront(a.out)
         fig_pe_rate(a.out)
+    if "dataflow" in only:
+        fig_dataflows(a.out)
+        fig_ws_reuse(a.out)
     if "roofline" in only:
         fig_roofline_theory(a.out)
         fig_stage_traffic(a.out)
